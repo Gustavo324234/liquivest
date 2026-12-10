@@ -43,6 +43,12 @@ build: build-on-chain build-off-chain
 test: build-on-chain test-on-chain test-off-chain test-integration
     @echo '{{BOLD + BLACK + BG_GREEN}}  ✓  All tests passed  {{NORMAL}}'
 
+# --- Frontend (Vite + React) ---
+frontend:
+    @if [ ! -d off-chain/dist ]; then just build; fi
+    @if [ ! -d frontend/node_modules ]; then cd frontend && npm install --no-fund --no-audit --loglevel=error; fi
+    cd frontend && npm run dev -- --host
+
 clean:
     just -f on-chain/Justfile clean
     just -f off-chain/Justfile clean
