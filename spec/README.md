@@ -21,5 +21,6 @@ against: if the code and the spec disagree, one of them is wrong.
 
 ## Documents
 
-- [`giftcard.md`](giftcard.md): the gift-card example protocol shipped with the
-  generated project. Replace it with your own protocol's spec.
+- [`liquivest.md`](liquivest.md): the LiquiVest protocol specification (actors,
+  `ProtocolSettings`, `StreamDatum`, redeemers, non-custodial pause rule, and
+  security invariants).

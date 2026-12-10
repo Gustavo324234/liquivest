@@ -4,6 +4,7 @@ import { config as loadDotenv } from "dotenv";
 import {
   BlockfrostProvider,
   customNetwork,
+  KoiosProvider,
   MeshWallet,
   type NetworkInput,
   YaciProvider,
@@ -30,15 +31,16 @@ const demeterUrl = (network: Network, apiKey: string) =>
 // seam — this code never names the tool that wrote it:
 //
 //   • INDEXER_URL set → a local devnet is up (e.g. Yaci DevKit). Use a
-//     YaciProvider against its Blockfrost-compatible API; no API key is
-//     needed, and the devnet's faucet (YACI_ADMIN_URL) can fund wallets.
-//   • INDEXER_URL absent → Demeter's Blockfrost-compatible API, which needs
-//     DEMETER_API_KEY.
-export type ChainProvider = BlockfrostProvider | YaciProvider;
+//     YaciProvider against its Blockfrost-compatible API.
+//   • DEMETER_API_KEY set → Demeter's Blockfrost-compatible API.
+//   • BLOCKFROST_API_KEY set → Standard Blockfrost API.
+//   • None set → automatic fallback to KoiosProvider(network).
+export type ChainProvider = BlockfrostProvider | YaciProvider | KoiosProvider;
 
 export type ProviderConfig =
   | { kind: "yaci"; url: string; adminUrl?: string }
-  | { kind: "blockfrost"; url: string };
+  | { kind: "blockfrost"; url?: string; projectId?: string }
+  | { kind: "koios"; network: Network };
 
 export type GiftCardEnv = {
   network: Network;
@@ -51,49 +53,58 @@ export type EnvResult =
   | { ok: true; env: GiftCardEnv }
   | { ok: false; missing: string[] };
 
+export type ProviderEnv = {
+  network: Network;
+  networkId: 0 | 1;
+  provider: ProviderConfig;
+};
+
+export type ProviderEnvResult =
+  | { ok: true; env: ProviderEnv }
+  | { ok: false; missing: string[] };
+
 /**
- * Load configuration from the environment. Reads the given dotenv files (the
- * shared `../.env` for CARDANO_NETWORK + the infrastructure connection details,
- * and the gitignored `.env.local` for secrets) without overriding anything
- * already set in `process.env`.
- *
- * Connecting to a local devnet (INDEXER_URL set): requires MNEMONIC.
- * Connecting to Demeter (INDEXER_URL absent): requires DEMETER_API_KEY and
- * MNEMONIC. CARDANO_NETWORK is optional (preview | preprod | mainnet;
- * default preview).
+ * Load chain provider configuration from the environment without requiring
+ * MNEMONIC (suitable for read-only queries or CIP-30 frontends).
  */
-export function loadEnv(
+export function loadProviderEnv(
   envFiles = ["../.env", ".env.local", ".env"],
-): EnvResult {
+): ProviderEnvResult {
   for (const path of envFiles) {
     if (existsSync(path)) loadDotenv({ path, override: false });
   }
 
-  const network = (process.env.CARDANO_NETWORK ?? "preview") as Network;
-  const mnemonicRaw = process.env.MNEMONIC ?? "";
+  const network = (process.env.CARDANO_NETWORK ?? "preprod") as Network;
   const indexerUrl = (process.env.INDEXER_URL ?? "").trim();
 
   const missing: string[] = [];
-  if (!(network in NETWORK_IDS))
+  if (!(network in NETWORK_IDS)) {
     missing.push("CARDANO_NETWORK (one of preview|preprod|mainnet)");
+    return { ok: false, missing };
+  }
 
-  // The connection seam: a local devnet (INDEXER_URL) wins over Demeter.
   let provider: ProviderConfig;
   if (indexerUrl) {
     const adminUrl = (process.env.YACI_ADMIN_URL ?? "").trim();
     provider = { kind: "yaci", url: indexerUrl, adminUrl: adminUrl || undefined };
-  } else {
+  } else if ((process.env.DEMETER_API_KEY ?? "").trim()) {
     const apiKey = (process.env.DEMETER_API_KEY ?? "").trim();
-    if (!apiKey) missing.push("DEMETER_API_KEY (or start a local devnet: INDEXER_URL)");
     provider = {
       kind: "blockfrost",
-      url: demeterUrl(network in NETWORK_IDS ? network : "preview", apiKey),
+      url: demeterUrl(network, apiKey),
+    };
+  } else if ((process.env.BLOCKFROST_API_KEY ?? "").trim()) {
+    const projectId = (process.env.BLOCKFROST_API_KEY ?? "").trim();
+    provider = {
+      kind: "blockfrost",
+      projectId,
+    };
+  } else {
+    provider = {
+      kind: "koios",
+      network,
     };
   }
-
-  // A signing wallet is needed in both modes.
-  if (!mnemonicRaw.trim()) missing.push("MNEMONIC");
-  if (missing.length > 0) return { ok: false, missing };
 
   return {
     ok: true,
@@ -101,7 +112,28 @@ export function loadEnv(
       network,
       networkId: NETWORK_IDS[network],
       provider,
-      mnemonic: mnemonicRaw.trim().split(/\s+/),
+    },
+  };
+}
+
+/**
+ * Load configuration from the environment, including MNEMONIC for CLI
+ * commands that sign with a local wallet.
+ */
+export function loadEnv(
+  envFiles = ["../.env", ".env.local", ".env"],
+): EnvResult {
+  const base = loadProviderEnv(envFiles);
+  const mnemonicRaw = (process.env.MNEMONIC ?? "").trim();
+  const missing = base.ok ? [] : [...base.missing];
+  if (!mnemonicRaw) missing.push("MNEMONIC");
+  if (missing.length > 0 || !base.ok) return { ok: false, missing };
+
+  return {
+    ok: true,
+    env: {
+      ...base.env,
+      mnemonic: mnemonicRaw.split(/\s+/),
     },
   };
 }
@@ -114,8 +146,13 @@ export function createProvider(config: ProviderConfig): ChainProvider {
       ? new YaciProvider(config.url, config.adminUrl)
       : new YaciProvider(config.url);
   }
-  // A URL (not a project id) selects Mesh's custom-endpoint mode.
-  return new BlockfrostProvider(config.url);
+  if (config.kind === "koios") {
+    return new KoiosProvider(config.network);
+  }
+  if (config.url) {
+    return new BlockfrostProvider(config.url);
+  }
+  return new BlockfrostProvider(config.projectId ?? "");
 }
 
 /**
