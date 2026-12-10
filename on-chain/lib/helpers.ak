@@ -4,7 +4,7 @@ use cardano/transaction.{
   InlineDatum, Input, NoDatum, Output, OutputReference, Transaction,
 }
 use contracts_library/settings/types.{SettingsDatum}
-use protocol_settings.{ProtocolSettings}
+use protocol_settings.{LiquiVestParams, ProtocolSettings}
 
 pub const test_token_name = "hello world"
 
@@ -15,6 +15,9 @@ pub const test_settings_policy =
   #"11111111111111111111111111111111111111111111111111111111"
 
 pub const test_settings_token_name = "settings"
+
+pub const test_fee_collector =
+  #"22222222222222222222222222222222222222222222222222222222"
 
 pub fn mock_output_reference(index: Int) -> OutputReference {
   OutputReference {
@@ -41,7 +44,15 @@ pub fn mock_input(output_reference: OutputReference) -> Input {
 /// The Settings UTxO as a reference input: the settings NFT plus ADA, with
 /// `pause_protocol` as the current value.
 pub fn mock_settings_input(pause_protocol: Bool) -> Input {
-  let current: Data = ProtocolSettings { pause_protocol }
+  let current: Data =
+    ProtocolSettings {
+      params: LiquiVestParams {
+        pause_protocol,
+        buyout_fee_bps: 30,
+        fee_collector: test_fee_collector,
+        max_validity_ms: 600_000,
+      },
+    }
   Input {
     output_reference: mock_output_reference(9),
     output: Output {

@@ -1,39 +1,103 @@
-use cardano/assets.{AssetName, PolicyId}
-use cardano/transaction.{Transaction}
+use aiken/primitive/bytearray
+use cardano/address
+use cardano/assets.{AssetName, PolicyId, add, from_lovelace}
+use cardano/transaction.{
+  InlineDatum, Input, Output, OutputReference, Transaction, placeholder,
+}
+use contracts_library/settings/types.{SettingsDatum}
 use contracts_library/settings/utils.{get_settings_datum}
 
-// This module only *reads* the Settings UTxO. The Settings validator itself is
-// not compiled here and is not in blueprint/plutus.json: it ships precompiled in
-// the `@contracts-library/meshjs` npm package, which the off-chain component
-// uses to deploy and update it (from the project root):
-//
-//   just -f off-chain/Justfile settings-init   # launch it (pause_protocol = false)
-//   just -f off-chain/Justfile pause           # set pause_protocol = true
-//   just -f off-chain/Justfile unpause         # set pause_protocol = false
-//
-// The gift card is bound to that deployment's settings NFT through the
-// `redeem` validator's parameters.
+pub const max_fee_bps: Int = 500
 
-/// The protocol-wide settings stored in the contracts-library Settings UTxO
-/// (its datum's `current` field). A single-field record encodes as
-/// `Constr(0, [_])`, the shape the library's `settings_typed` validator
-/// requires (the variant this project deploys). To hold more settings, wrap
-/// them in that single field (e.g. `ProtocolSettings { params: Params }`), or
-/// build your own Settings validator with contracts-library-aiken.
-pub type ProtocolSettings {
+pub const min_fee_utxo_lovelace: Int = 1_500_000
+
+pub type LiquiVestParams {
   pause_protocol: Bool,
+  buyout_fee_bps: Int,
+  fee_collector: ByteArray,
+  max_validity_ms: Int,
 }
 
-/// Read the settings from the transaction's reference input that holds the
-/// settings NFT. Fails if that reference input is missing or malformed.
-/// `settings_policy` and `settings_token_name` must come from validator
-/// parameters, never from a datum or redeemer.
+/// Wrapped in a single-field record so it encodes as `Constr(0, [_])`,
+/// matching `@contracts-library/meshjs` precompiled `settings_typed` validator.
+pub type ProtocolSettings {
+  params: LiquiVestParams,
+}
+
+/// Read and validate the protocol settings from the transaction's reference
+/// input that holds the settings NFT. Fails if missing, malformed, or out of
+/// safety bounds.
 pub fn read(
   tx: Transaction,
   settings_policy: PolicyId,
   settings_token_name: AssetName,
-) -> ProtocolSettings {
+) -> LiquiVestParams {
   let datum = get_settings_datum(tx, settings_policy, settings_token_name)
-  expect settings: ProtocolSettings = datum.current
-  settings
+  expect wrapped: ProtocolSettings = datum.current
+  let p = wrapped.params
+  expect p.buyout_fee_bps >= 0 && p.buyout_fee_bps <= max_fee_bps
+  expect bytearray.length(p.fee_collector) == 28
+  expect p.max_validity_ms > 0
+  p
+}
+
+const test_policy: PolicyId =
+  #"11111111111111111111111111111111111111111111111111111111"
+
+const test_token: AssetName = "settings"
+
+const test_collector: ByteArray =
+  #"22222222222222222222222222222222222222222222222222222222"
+
+fn mk_settings_tx(params: LiquiVestParams) -> Transaction {
+  let current: Data = ProtocolSettings { params }
+  let ref_in =
+    Input {
+      output_reference: OutputReference {
+        transaction_id: #"0000000000000000000000000000000000000000000000000000000000000000",
+        output_index: 9,
+      },
+      output: Output {
+        address: address.from_script(test_policy),
+        value: from_lovelace(2_000_000) |> add(test_policy, test_token, 1),
+        datum: InlineDatum(
+          SettingsDatum { current, next: None, next_apply: None },
+        ),
+        reference_script: None,
+      },
+    }
+  Transaction { ..placeholder, reference_inputs: [ref_in] }
+}
+
+test success_read_valid_30_bps_settings() {
+  let tx =
+    mk_settings_tx(
+      LiquiVestParams {
+        pause_protocol: False,
+        buyout_fee_bps: 30,
+        fee_collector: test_collector,
+        max_validity_ms: 600_000,
+      },
+    )
+  let p = read(tx, test_policy, test_token)
+  p.buyout_fee_bps == 30 && !p.pause_protocol
+}
+
+test fail_read_missing_settings_ref_input() fail {
+  expect _p = read(placeholder, test_policy, test_token)
+  True
+}
+
+test fail_read_excessive_fee_bps() fail {
+  let tx =
+    mk_settings_tx(
+      LiquiVestParams {
+        pause_protocol: False,
+        buyout_fee_bps: 501,
+        fee_collector: test_collector,
+        max_validity_ms: 600_000,
+      },
+    )
+  expect _p = read(tx, test_policy, test_token)
+  True
 }
