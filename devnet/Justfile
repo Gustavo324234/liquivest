@@ -50,3 +50,14 @@ clean:
     @pkill -f "$HOME/.yaci-cli/" 2>/dev/null || true
     @node scripts/set-env.mjs --clear
     @echo "Cleared the devnet connection details from ../.env."
+
+# Start Yaci DevKit in Docker (Windows-friendly) and publish ../.env
+docker-up:
+    node scripts/set-env.mjs
+    docker rm -f liquivest-yaci 2>/dev/null || true
+    docker run -d --name liquivest-yaci -p 8080:8080 -p 10000:10000 bloxbean/yaci-cli:0.12.0 up --enable-yaci-store
+
+# Stop Yaci DevKit Docker container and clear ../.env
+docker-down:
+    docker rm -f liquivest-yaci 2>/dev/null || true
+    node scripts/set-env.mjs --clear
