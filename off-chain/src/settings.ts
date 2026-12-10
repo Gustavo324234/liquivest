@@ -71,10 +71,18 @@ export type SettingsDeployment = {
   applyDelay: number;
 };
 
+export type LiquiVestParams = {
+  paused: boolean;
+  buyoutFeeBps: number;
+  feeCollector: string;
+  maxValidityMs: number;
+};
+
 /** The current value and any pending proposal. */
 export type SettingsState = {
+  current: LiquiVestParams;
   paused: boolean;
-  pending: { paused: boolean; applyAfter: number } | null;
+  pending: { params: LiquiVestParams; paused: boolean; applyAfter: number } | null;
 };
 
 /** The contracts-library parameters of a deployment. */
@@ -111,17 +119,25 @@ export function settingsRefFor(
 }
 
 /**
- * `ProtocolSettings { pause_protocol }` as Plutus data: `Constr 0 [Bool]`,
- * where `False` is `Constr 0 []` and `True` is `Constr 1 []`.
+ * `ProtocolSettings { params: LiquiVestParams }` as Plutus data:
+ * `Constr 0 [Constr 0 [Bool, Int, ByteArray, Int]]`.
  */
-export function protocolSettingsData(paused: boolean): Data {
-  return mConStr0([paused ? mConStr1([]) : mConStr0([])]);
+export function protocolSettingsData(params: LiquiVestParams): Data {
+  return mConStr0([
+    mConStr0([
+      params.paused ? mConStr1([]) : mConStr0([]),
+      params.buyoutFeeBps,
+      params.feeCollector,
+      params.maxValidityMs,
+    ]),
+  ]);
 }
 
 type PlutusJson = {
   constructor?: number | bigint;
   fields?: PlutusJson[];
   int?: number | bigint;
+  bytes?: string;
 };
 
 /**
@@ -133,12 +149,32 @@ function constrIndex(value: PlutusJson | undefined): number | null {
   return typeof index === "number" || typeof index === "bigint" ? Number(index) : null;
 }
 
-function decodePaused(value: PlutusJson | undefined): boolean {
-  const flag = constrIndex(value?.fields?.[0]);
-  if (constrIndex(value) !== 0 || (flag !== 0 && flag !== 1)) {
+function decodeParams(value: PlutusJson | undefined): LiquiVestParams {
+  if (constrIndex(value) !== 0) {
     throw new Error("Settings value is not a ProtocolSettings record");
   }
-  return flag === 1;
+  const inner = value?.fields?.[0];
+  if (constrIndex(inner) !== 0 || (inner?.fields?.length ?? 0) < 4) {
+    throw new Error("Settings inner value is not a LiquiVestParams record");
+  }
+  const [pausedField, feeField, collectorField, validityField] = inner!.fields!;
+  const flag = constrIndex(pausedField);
+  if (flag !== 0 && flag !== 1) {
+    throw new Error("Invalid pause_protocol Bool in LiquiVestParams");
+  }
+  if (
+    feeField?.int === undefined ||
+    collectorField?.bytes === undefined ||
+    validityField?.int === undefined
+  ) {
+    throw new Error("Invalid fields in LiquiVestParams");
+  }
+  return {
+    paused: flag === 1,
+    buyoutFeeBps: Number(feeField.int),
+    feeCollector: collectorField.bytes,
+    maxValidityMs: Number(validityField.int),
+  };
 }
 
 /** Plutus `Option`: `Constr 0 [x]` is Some(x), `Constr 1 []` is None. */
@@ -153,18 +189,23 @@ export function decodeSettings(datumCbor: string): {
 } {
   const json = deserializeDatum<PlutusJson>(datumCbor);
   const [current, next, nextApply] = json.fields ?? [];
-  const paused = decodePaused(current);
+  const currentParams = decodeParams(current);
   const nextValue = decodeOption(next);
   const nextApplyValue = decodeOption(nextApply);
+  const nextParams = nextValue ? decodeParams(nextValue) : null;
   const pending =
-    nextValue && nextApplyValue?.int !== undefined
-      ? { paused: decodePaused(nextValue), applyAfter: Number(nextApplyValue.int) }
+    nextParams && nextApplyValue?.int !== undefined
+      ? {
+          params: nextParams,
+          paused: nextParams.paused,
+          applyAfter: Number(nextApplyValue.int),
+        }
       : null;
   return {
-    state: { paused, pending },
+    state: { current: currentParams, paused: currentParams.paused, pending },
     datum: {
-      current: protocolSettingsData(paused),
-      next: pending ? protocolSettingsData(pending.paused) : null,
+      current: protocolSettingsData(currentParams),
+      next: pending ? protocolSettingsData(pending.params) : null,
       nextApply: pending ? pending.applyAfter : null,
     },
   };
@@ -201,7 +242,13 @@ export type SettingsInput = {
  * deployment to persist once it is submitted.
  */
 export async function launchSettings(
-  input: SettingsInput & { applyDelay?: number; paused?: boolean },
+  input: SettingsInput & {
+    applyDelay?: number;
+    paused?: boolean;
+    buyoutFeeBps?: number;
+    feeCollector?: string;
+    maxValidityMs?: number;
+  },
 ): Promise<{ built: BuiltTx; deployment: SettingsDeployment }> {
   const builder = new TxBuilder({ network: input.network, provider: input.provider });
   const { utxos, changeAddress } = await builder.readPayer(input.wallet);
@@ -215,11 +262,18 @@ export async function launchSettings(
     applyDelay: input.applyDelay ?? 0,
   };
 
+  const initialParams: LiquiVestParams = {
+    paused: input.paused ?? false,
+    buyoutFeeBps: input.buyoutFeeBps ?? 30,
+    feeCollector: input.feeCollector ?? authKeyHash,
+    maxValidityMs: input.maxValidityMs ?? 600_000,
+  };
+
   const parts = launchParts({
     script: settingsScriptFor(deployment),
     seedUtxo: toMeshUtxo(seed),
     datum: {
-      current: protocolSettingsData(input.paused ?? false),
+      current: protocolSettingsData(initialParams),
       next: null,
       nextApply: null,
     },
@@ -262,12 +316,12 @@ export class ProtocolSettings {
   }
 
   /**
-   * Build the transaction that proposes `{ pause_protocol: paused }`, valid
-   * from `now` (default: the chain's). Returns the built, UNSIGNED transaction
-   * and the earliest time (POSIX ms) it can be applied.
+   * Build the transaction that proposes updated `LiquiVestParams`, valid from
+   * `now` (default: the chain's). Returns the built, UNSIGNED transaction and
+   * the earliest time (POSIX ms) it can be applied.
    */
-  async proposePaused(
-    paused: boolean,
+  async proposeParams(
+    nextParams: LiquiVestParams,
     now?: number,
   ): Promise<{ built: BuiltTx; applyAfter: number }> {
     const validFrom = now ?? (await chainTime(this.input.provider));
@@ -282,11 +336,23 @@ export class ProtocolSettings {
       script: settingsScriptFor(this.deployment),
       settingsUtxo: utxo,
       datum,
-      newValue: protocolSettingsData(paused),
+      newValue: protocolSettingsData(nextParams),
       proposeAuth: { kind: "key", hash: this.deployment.authKeyHash },
     });
     const built = await this.builder.build(parts, { payer: this.input.wallet });
     return { built, applyAfter: proposalTiming(timing).nextApply };
+  }
+
+  /**
+   * Build the transaction that proposes `{ pause_protocol: paused }` while
+   * preserving all other current `LiquiVestParams`.
+   */
+  async proposePaused(
+    paused: boolean,
+    now?: number,
+  ): Promise<{ built: BuiltTx; applyAfter: number }> {
+    const { state } = await this.fetch();
+    return this.proposeParams({ ...state.current, paused }, now);
   }
 
   /**

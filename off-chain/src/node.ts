@@ -10,7 +10,7 @@ import {
   YaciProvider,
 } from "@meshsdk/core";
 
-import { GiftCardContract } from "./contract.js";
+import { LiquiVestContract } from "./contract.js";
 import { chainTime, ProtocolSettings, type SettingsDeployment } from "./settings.js";
 
 // Node-only helpers: reading configuration from the environment, persisting the
@@ -241,11 +241,11 @@ export async function createWalletFromEnv(env: GiftCardEnv): Promise<{
  * a GiftCardContract gated by it. Backend convenience; a frontend constructs
  * ProtocolSettings / GiftCardContract directly with its own wallet.
  */
-export async function createGiftCardContractFromEnv(options: {
+export async function createLiquiVestContractFromEnv(options: {
   env: GiftCardEnv;
   deployment: SettingsDeployment;
 }): Promise<{
-  contract: GiftCardContract;
+  contract: LiquiVestContract;
   settings: ProtocolSettings;
   wallet: MeshWallet;
   provider: ChainProvider;
@@ -255,7 +255,7 @@ export async function createGiftCardContractFromEnv(options: {
   const network = await resolveNetwork(env, provider);
 
   const settings = new ProtocolSettings({ provider, wallet, network, deployment });
-  const contract = new GiftCardContract({
+  const contract = new LiquiVestContract({
     provider,
     network,
     wallet,

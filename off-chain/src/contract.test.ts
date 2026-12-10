@@ -1,73 +1,56 @@
 import { describe, expect, it } from "vitest";
+import { vestedQuantity } from "@contracts-library/meshjs";
 
 import {
-  getBundledValidators,
-  GiftCardContract,
-  hasBundledBlueprint,
-  type SettingsRef,
+  computeBuyoutSplit,
+  LiquiVestContract,
+  type StreamDatum,
+  streamDatumToData,
+  streamRedeemer,
 } from "./contract.js";
-import { settingsRefFor } from "./settings.js";
 
-// The blueprint is bundled before tests run (the npm "pretest" hook calls
-// scripts/bundle-blueprint.mjs), so these run only once the on-chain component
-// has been built. They need no wallet or network — script parameterisation and
-// address derivation are pure.
-const bundled = hasBundledBlueprint();
-
-// A throwaway seed UTxO — script derivation is pure, so any well-formed
-// reference works for an offline test.
-const SEED_UTXO = {
-  txHash: "0000000000000000000000000000000000000000000000000000000000000000",
-  outputIndex: 0,
-};
-
-function settingsRef(outputIndex: number): SettingsRef {
-  return settingsRefFor(
-    {
-      seedUtxo: { ...SEED_UTXO, outputIndex },
-      authKeyHash: "00000000000000000000000000000000000000000000000000000000",
-      applyDelay: 0,
-    },
-    0,
-  );
-}
-
-function offlineContract(settings: SettingsRef): GiftCardContract {
-  return new GiftCardContract({
-    // Pure derivation does not touch these; cast for the offline test.
-    provider: undefined as never,
-    wallet: undefined as never,
-    network: "preview",
-    settings,
-  });
-}
-
-describe("GiftCard off-chain", () => {
-  it.runIf(bundled)("bundles both validators from the blueprint", () => {
-    const { giftCard, redeem } = getBundledValidators();
-    expect(giftCard.length).toBeGreaterThan(0);
-    expect(redeem.length).toBeGreaterThan(0);
+describe("LiquiVestContract pure helpers", () => {
+  it("computeBuyoutSplit applies 30 bps on large streams", () => {
+    const { fee, sellerNet } = computeBuyoutSplit(1_000_000_000n, 30);
+    expect(fee).toBe(3_000_000n);
+    expect(sellerNet).toBe(997_000_000n);
   });
 
-  it.runIf(bundled)(
-    "derives a policy id and redeem address from the bundled blueprint",
-    () => {
-      const scripts = offlineContract(settingsRef(0)).getScripts("hello world", SEED_UTXO);
+  it("computeBuyoutSplit enforces 1.5 ADA min-UTxO floor on small streams", () => {
+    const { fee, sellerNet } = computeBuyoutSplit(100_000_000n, 30);
+    expect(fee).toBe(1_500_000n);
+    expect(sellerNet).toBe(98_500_000n);
+  });
 
-      // Policy id is a 28-byte blake2b-224 hash → 56 hex chars.
-      expect(scripts.policyId).toMatch(/^[0-9a-f]{56}$/);
-      // Preview/preprod script addresses are bech32 with the `addr_test` HRP.
-      expect(scripts.redeemAddress.startsWith("addr_test")).toBe(true);
-      // The asset unit is policy id + hex token name ("hello world").
-      expect(scripts.unit).toBe(scripts.policyId + "68656c6c6f20776f726c64");
-    },
-  );
+  it("computeBuyoutSplit returns 0 fee when buyoutFeeBps is 0", () => {
+    const { fee, sellerNet } = computeBuyoutSplit(100_000_000n, 0);
+    expect(fee).toBe(0n);
+    expect(sellerNet).toBe(100_000_000n);
+  });
 
-  it.runIf(bundled)("binds the redeem address to the Settings instance", () => {
-    const a = offlineContract(settingsRef(0)).getScripts("hello world", SEED_UTXO);
-    const b = offlineContract(settingsRef(1)).getScripts("hello world", SEED_UTXO);
-    // Same mint policy, different redeem script: the settings are a parameter.
-    expect(b.policyId).toBe(a.policyId);
-    expect(b.redeemAddress).not.toBe(a.redeemAddress);
+  it("encodes StreamDatum and redeemers with Plutus V3 constructors", () => {
+    const datum: StreamDatum = {
+      schedule: {
+        beneficiary: { kind: "key", hash: "11".repeat(28) },
+        locker: { kind: "key", hash: "22".repeat(28) },
+        vesting: [{ policyId: "", assetName: "", total: 100_000_000n }],
+        startTime: 1000,
+        endTime: 2000,
+        recoveryTime: 3000,
+      },
+      revocable: true,
+      buyoutAsk: 90_000_000n,
+    };
+    const data = streamDatumToData(datum);
+    expect(data).toBeDefined();
+    expect(streamRedeemer.claim()).toEqual({ alternative: 0, fields: [] });
+    expect(streamRedeemer.confirmStream()).toEqual({ alternative: 3, fields: [] });
+    expect(streamRedeemer.cancelBuyout()).toEqual({ alternative: 5, fields: [] });
+  });
+
+  it("computes linear vestedQuantity for Fair Clawback", () => {
+    const vested = vestedQuantity(100_000_000n, 1000, 2000, 1500);
+    expect(vested).toBe(50_000_000n);
+    expect(typeof LiquiVestContract).toBe("function");
   });
 });
