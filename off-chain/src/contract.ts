@@ -44,10 +44,15 @@ export type Blueprint = {
   [key: string]: unknown;
 };
 
-export function findValidator(bp: Blueprint | null, title: string): string {
+export function findValidator(bp: Blueprint | null, suffix: string): string {
   if (!bp) throw new Error("No blueprint bundled");
-  const v = bp.validators.find((entry) => entry.title === title);
-  if (!v) throw new Error(`Validator "${title}" not found in blueprint`);
+  const v = bp.validators.find(
+    (entry) => entry.title === suffix || entry.title.endsWith(`.${suffix}`),
+  );
+  if (!v) {
+    const known = bp.validators.map((x) => x.title).join(", ");
+    throw new Error(`Validator "${suffix}" not found in blueprint. Available: ${known}`);
+  }
   return v.compiledCode;
 }
 

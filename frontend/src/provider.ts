@@ -12,6 +12,7 @@ export function createFrontendProvider(): ProviderInfo {
   const network = (env.VITE_CARDANO_NETWORK ||
     env.CARDANO_NETWORK ||
     "preprod") as "preprod" | "preview" | "mainnet";
+  const koiosNetwork = network === "mainnet" ? "api" : network;
 
   const demeterKey = (env.VITE_DEMETER_API_KEY || env.DEMETER_API_KEY || "").trim();
   if (demeterKey) {
@@ -32,8 +33,9 @@ export function createFrontendProvider(): ProviderInfo {
     };
   }
 
+  const koiosKey = (env.VITE_KOIOS_API_KEY || env.KOIOS_API_KEY || "").trim();
   return {
-    provider: new KoiosProvider(network),
+    provider: koiosKey ? new KoiosProvider(koiosNetwork, koiosKey) : new KoiosProvider(koiosNetwork),
     label: `Koios (${network})`,
     network,
   };

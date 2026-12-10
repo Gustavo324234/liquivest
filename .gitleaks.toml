@@ -1,0 +1,11 @@
+﻿title = "LiquiVest gitleaks config"
+
+[extend]
+# Use default gitleaks rules.
+
+[allowlist]
+description = "Allow only known empty env placeholders (no real values)"
+regexes = [
+  '''(?m)^(DEMETER_API_KEY|BLOCKFROST_API_KEY|KOIOS_API_KEY|MNEMONIC|INDEXER_URL|INDEXER_PORT|NODE_SOCKET_PATH|OGMIOS_URL|TX_SUBMIT_URL|DOLOS_GRPC_URL|CARDANO_NODE_API_URL)\s*=\s*(#.*)?$''',
+  '''(?m)^CARDANO_NETWORK\s*=\s*(preprod|preview|mainnet)\s*$''',
+]

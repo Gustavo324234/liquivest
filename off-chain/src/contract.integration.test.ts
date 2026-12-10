@@ -9,6 +9,12 @@ const INDEXER_URL = process.env.INDEXER_URL ?? "";
 const YACI_ADMIN_URL = process.env.YACI_ADMIN_URL ?? "http://localhost:10000";
 const hasDevnet = Boolean(INDEXER_URL);
 
+async function signAndSubmit(built: { sign: () => Promise<void>; submit: () => Promise<unknown>; txHash: string }): Promise<string> {
+  await built.sign();
+  await built.submit();
+  return built.txHash;
+}
+
 async function makeFundedWallet(
   provider: YaciProvider,
   adaAmount = "2000",
@@ -64,7 +70,7 @@ describe.skipIf(!hasDevnet)("LiquiVest E2E (Yaci DevKit)", () => {
         applyDelay: 0,
         buyoutFeeBps: 30,
       });
-      const settingsTxHash = (await (await settingsTx.sign()).submit()).txHash;
+      const settingsTxHash = await signAndSubmit(settingsTx);
       await waitForTx(provider, settingsTxHash);
 
       const settings = new ProtocolSettings({
@@ -103,7 +109,7 @@ describe.skipIf(!hasDevnet)("LiquiVest E2E (Yaci DevKit)", () => {
         revocable: true,
         preserveCallerStake: true,
       });
-      const create1Hash = (await (await create1.sign()).submit()).txHash;
+      const create1Hash = await signAndSubmit(create1);
       await waitForTx(provider, create1Hash);
 
       // Wait a bit so more vests, then contractor claims partially
@@ -117,7 +123,7 @@ describe.skipIf(!hasDevnet)("LiquiVest E2E (Yaci DevKit)", () => {
       const claim1 = await contractorContract.claimStream({
         streamUtxo: s1.utxo,
       });
-      const claim1Hash = (await (await claim1.sign()).submit()).txHash;
+      const claim1Hash = await signAndSubmit(claim1);
       await waitForTx(provider, claim1Hash);
 
       // Treasury revokes remaining stream (Fair Clawback)
@@ -133,7 +139,7 @@ describe.skipIf(!hasDevnet)("LiquiVest E2E (Yaci DevKit)", () => {
         streamUtxo: s1After.utxo,
         beneficiaryAddress: contractorAddr,
       });
-      const revoke1Hash = (await (await revoke1.sign()).submit()).txHash;
+      const revoke1Hash = await signAndSubmit(revoke1);
       await waitForTx(provider, revoke1Hash);
 
       // Scenario 2: Factoring / Buyout + Non-Custodial Pause
@@ -146,7 +152,7 @@ describe.skipIf(!hasDevnet)("LiquiVest E2E (Yaci DevKit)", () => {
         revocable: true,
         preserveCallerStake: true,
       });
-      const create2Hash = (await (await create2.sign()).submit()).txHash;
+      const create2Hash = await signAndSubmit(create2);
       await waitForTx(provider, create2Hash);
 
       const s2Created = (
@@ -157,7 +163,7 @@ describe.skipIf(!hasDevnet)("LiquiVest E2E (Yaci DevKit)", () => {
       const confirmTx = await treasuryContract.confirmStream({
         streamUtxo: s2Created.utxo,
       });
-      const confirmHash = (await (await confirmTx.sign()).submit()).txHash;
+      const confirmHash = await signAndSubmit(confirmTx);
       await waitForTx(provider, confirmHash);
 
       const s2Confirmed = (
@@ -169,18 +175,16 @@ describe.skipIf(!hasDevnet)("LiquiVest E2E (Yaci DevKit)", () => {
         streamUtxo: s2Confirmed.utxo,
         askLovelace: 90_000_000n,
       });
-      const listHash = (await (await listTx.sign()).submit()).txHash;
+      const listHash = await signAndSubmit(listTx);
       await waitForTx(provider, listHash);
 
       // Pause protocol
       const { built: propPause, applyAfter: pauseAt } =
         await settings.proposePaused(true);
-      const propPauseHash = (await (await propPause.sign()).submit()).txHash;
+      const propPauseHash = await signAndSubmit(propPause);
       await waitForTx(provider, propPauseHash);
       await waitUntil(provider, pauseAt);
-      const applyPauseHash = (
-        await (await (await settings.apply()).sign()).submit()
-      ).txHash;
+      const applyPauseHash = await signAndSubmit(await settings.apply());
       await waitForTx(provider, applyPauseHash);
 
       const s2Listed = (
@@ -199,13 +203,10 @@ describe.skipIf(!hasDevnet)("LiquiVest E2E (Yaci DevKit)", () => {
       // Unpause protocol
       const { built: propUnpause, applyAfter: unpauseAt } =
         await settings.proposePaused(false);
-      const propUnpauseHash = (await (await propUnpause.sign()).submit())
-        .txHash;
+      const propUnpauseHash = await signAndSubmit(propUnpause);
       await waitForTx(provider, propUnpauseHash);
       await waitUntil(provider, unpauseAt);
-      const applyUnpauseHash = (
-        await (await (await settings.apply()).sign()).submit()
-      ).txHash;
+      const applyUnpauseHash = await signAndSubmit(await settings.apply());
       await waitForTx(provider, applyUnpauseHash);
 
       // Buyout succeeds now
@@ -214,7 +215,7 @@ describe.skipIf(!hasDevnet)("LiquiVest E2E (Yaci DevKit)", () => {
         sellerAddress: contractorAddr,
         feeCollectorAddress: treasuryAddr,
       });
-      const buyoutHash = (await (await buyoutTx.sign()).submit()).txHash;
+      const buyoutHash = await signAndSubmit(buyoutTx);
       await waitForTx(provider, buyoutHash);
 
       // Buyer is now the new beneficiary and can Claim
@@ -226,8 +227,7 @@ describe.skipIf(!hasDevnet)("LiquiVest E2E (Yaci DevKit)", () => {
       const buyerClaimTx = await buyerContract.claimStream({
         streamUtxo: s2Bought.utxo,
       });
-      const buyerClaimHash = (await (await buyerClaimTx.sign()).submit())
-        .txHash;
+      const buyerClaimHash = await signAndSubmit(buyerClaimTx);
       await waitForTx(provider, buyerClaimHash);
     },
     300_000,

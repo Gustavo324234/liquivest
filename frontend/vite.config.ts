@@ -9,7 +9,7 @@ export default defineConfig({
       globals: { Buffer: false, global: false, process: false },
     }),
   ],
-  envPrefix: ["VITE_", "DEMETER_", "BLOCKFROST_", "CARDANO_"],
+  envPrefix: ["VITE_", "DEMETER_", "BLOCKFROST_", "KOIOS_", "CARDANO_"],
   envDir: "..",
   define: {
     global: "globalThis",

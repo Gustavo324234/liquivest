@@ -53,4 +53,21 @@ describe("LiquiVestContract pure helpers", () => {
     expect(vested).toBe(50_000_000n);
     expect(typeof LiquiVestContract).toBe("function");
   });
+
+  it("instantiates LiquiVestContract from bundled blueprint and derives stream address", () => {
+    const mockProvider = {} as never;
+    const mockWallet = {} as never;
+    const contract = new LiquiVestContract({
+      provider: mockProvider,
+      network: "preprod",
+      wallet: mockWallet,
+      settings: {
+        policyId: "11".repeat(28),
+        tokenName: "73657474696e6773",
+        address: "addr_test1...",
+      },
+    });
+    expect(contract.streamScriptHash).toMatch(/^[0-9a-f]{56}$/i);
+    expect(contract.getStreamAddress("22".repeat(28))).toMatch(/^addr_test1/);
+  });
 });

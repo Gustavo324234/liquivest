@@ -163,15 +163,16 @@ export default function App() {
 
   async function submitBuiltTx(
     label: string,
-    buildFn: () => Promise<{ sign: () => Promise<{ submit: () => Promise<{ txHash: string }> }> }>,
+    buildFn: () => Promise<{ sign: () => Promise<unknown>; submit: () => Promise<unknown>; txHash: string }>,
   ) {
     setBusy(true);
     setStatusMsg(`${label}: building transaction...`);
     try {
       const built = await buildFn();
       setStatusMsg(`${label}: awaiting CIP-30 signature...`);
-      const signed = await built.sign();
-      const { txHash } = await signed.submit();
+      await built.sign();
+      await built.submit();
+      const txHash = built.txHash;
       setLastTxHash(txHash);
       setStatusMsg(`${label}: submitted ${txHash.slice(0, 12)}...`);
       setTimeout(refreshData, 4000);
@@ -194,8 +195,9 @@ export default function App() {
         applyDelay: 0,
         buyoutFeeBps: 30,
       });
-      const signed = await built.sign();
-      const { txHash } = await signed.submit();
+      await built.sign();
+      await built.submit();
+      const txHash = built.txHash;
       localStorage.setItem("liquivest_settings_deployment", JSON.stringify(dep));
       setDeployment(dep);
       setLastTxHash(txHash);

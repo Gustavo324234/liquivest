@@ -22,6 +22,12 @@ import { chainTime, ProtocolSettings, type SettingsDeployment } from "./settings
 const NETWORK_IDS = { preview: 0, preprod: 0, mainnet: 1 } as const;
 export type Network = keyof typeof NETWORK_IDS;
 
+type KoiosNetwork = "preview" | "preprod" | "api";
+
+function toKoiosNetwork(network: Network): KoiosNetwork {
+  return network === "mainnet" ? "api" : network;
+}
+
 // Demeter's Blockfrost-compatible API, authenticated by the key in the hostname.
 const demeterUrl = (network: Network, apiKey: string) =>
   `https://${apiKey}.cardano-${network}.blockfrost-m1.demeter.run/api/v0`;
@@ -40,7 +46,7 @@ export type ChainProvider = BlockfrostProvider | YaciProvider | KoiosProvider;
 export type ProviderConfig =
   | { kind: "yaci"; url: string; adminUrl?: string }
   | { kind: "blockfrost"; url?: string; projectId?: string }
-  | { kind: "koios"; network: Network };
+  | { kind: "koios"; network: Network; apiKey?: string };
 
 export type GiftCardEnv = {
   network: Network;
@@ -100,9 +106,11 @@ export function loadProviderEnv(
       projectId,
     };
   } else {
+    const apiKey = (process.env.KOIOS_API_KEY ?? "").trim();
     provider = {
       kind: "koios",
       network,
+      apiKey: apiKey || undefined,
     };
   }
 
@@ -147,7 +155,10 @@ export function createProvider(config: ProviderConfig): ChainProvider {
       : new YaciProvider(config.url);
   }
   if (config.kind === "koios") {
-    return new KoiosProvider(config.network);
+    const network = toKoiosNetwork(config.network);
+    return config.apiKey
+      ? new KoiosProvider(network, config.apiKey)
+      : new KoiosProvider(network);
   }
   if (config.url) {
     return new BlockfrostProvider(config.url);

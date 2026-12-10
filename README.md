@@ -35,3 +35,10 @@ just build      # Compile Aiken validators (Plutus V3) & bundle off-chain SDK
 just test       # Run Aiken unit tests (21 checks) & MeshJS off-chain tests
 just frontend   # Start the Preprod web dApp (Vite + React + CIP-30)
 ```
+
+
+## License
+
+Licensed under the [Apache License, Version 2.0](LICENSE) (`Apache-2.0`).
+
+Built with [input-output-hk/contracts-library](https://github.com/input-output-hk/contracts-library) (`Apache-2.0`).

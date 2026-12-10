@@ -1,6 +1,7 @@
 {
   "name": "liquivest-off-chain",
   "version": "0.0.0",
+  "license": "Apache-2.0",
   "description": "Off-chain GiftCard + contracts-library Settings bindings for liquivest — importable as a library",
   "type": "module",
   "main": "./dist/index.js",

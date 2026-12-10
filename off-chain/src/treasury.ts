@@ -17,14 +17,23 @@ import {
 import {
   type Credential,
   invokeWithdrawalScript,
+  launchParts,
   lovelaceSpendingLimitScript,
+  settingsTypedScript,
   smartWalletScript,
+  settingsScriptAddress,
   smartWalletScriptAddress,
+  walletConfigToData,
   type WalletDatum,
+  walletDatumToData,
   walletDepositParts,
   walletMintParts,
   walletSpendRedeemer,
 } from "@contracts-library/meshjs";
+
+function stringToHex(value: string): string {
+  return Buffer.from(value, "utf8").toString("hex");
+}
 
 import {
   type GiftCardProvider,
@@ -67,7 +76,7 @@ export class SmartWalletTreasury {
     this.network = config.network;
     this.networkId = networkConfig(config.network).networkId === 1 ? 1 : 0;
     this.wallet = config.wallet;
-    this.walletTokenName = config.walletTokenName ?? "liquivest-treasury";
+    this.walletTokenName = config.walletTokenName ?? stringToHex("liquivest-treasury");
     this.builder = new TxBuilder({
       network: config.network,
       provider: config.provider,
@@ -115,6 +124,7 @@ export class SmartWalletTreasury {
       datum,
       admin,
       networkId: this.networkId,
+      registerScripts: [this.spendingLimitScript],
     });
     return this.builder.build(parts, { payer: this.wallet });
   }
@@ -147,6 +157,9 @@ export class SmartWalletTreasury {
   async createStreamFromSmartWallet(params: {
     contract: LiquiVestContract;
     treasuryUtxo: UTxO;
+    /** Smart Wallet config settings reference (WalletConfig). */
+    walletSettingsUtxo?: UTxO;
+    /** Backward-compatible alias for walletSettingsUtxo. */
     settingsRefUtxo?: UTxO;
     beneficiaryAddress: string;
     amountLovelace: bigint;
@@ -185,6 +198,22 @@ export class SmartWalletTreasury {
       buyoutAsk: null,
     };
 
+    const walletDatum: WalletDatum = {
+      spenders: [
+        { scriptHash: this.spendingLimitHash, data: { alternative: 0, fields: [] } },
+      ],
+      depositors: [],
+    };
+
+    const remainingWalletAssets = params.treasuryUtxo.output.amount.map((asset) => {
+      if (asset.unit !== "lovelace") return asset;
+      const remaining = BigInt(asset.quantity) - params.amountLovelace;
+      if (remaining < 0n) {
+        throw new Error("Treasury UTxO does not have enough lovelace for stream funding");
+      }
+      return { unit: "lovelace", quantity: remaining.toString() };
+    });
+
     const parts: PartEntry[] = [
       spend.plutus({
         utxo: params.treasuryUtxo,
@@ -192,6 +221,11 @@ export class SmartWalletTreasury {
         redeemer: { data: walletSpendRedeemer() },
       }),
       invokeWithdrawalScript(this.spendingLimitScript),
+      output({
+        address: this.walletAddress,
+        value: remainingWalletAssets,
+        datum: { type: "inline", data: walletDatumToData(walletDatum) },
+      }),
       output({
         address: streamAddr,
         value: [
@@ -202,10 +236,65 @@ export class SmartWalletTreasury {
       ...params.signerKeyHashes.map((keyHash) => guard.pubKey({ keyHash })),
     ];
 
-    if (params.settingsRefUtxo) {
-      parts.push(referenceInput({ utxo: params.settingsRefUtxo }));
+    const refUtxo = params.walletSettingsUtxo ?? params.settingsRefUtxo;
+    if (refUtxo) {
+      parts.push(referenceInput({ utxo: refUtxo }));
     }
 
     return this.builder.build(parts, { payer: this.wallet });
   }
+}
+
+export async function launchWalletConfigSettings(params: {
+  provider: GiftCardProvider;
+  wallet: TxWallet;
+  network: NetworkInput;
+  members: string[];
+  threshold: number;
+}): Promise<{ built: BuiltTx; policyId: string; tokenName: string; address: string }> {
+  const builder = new TxBuilder({
+    network: params.network,
+    provider: params.provider,
+  });
+  const { utxos, changeAddress } = await builder.readPayer(params.wallet);
+  const seedUtxo = utxos[0];
+  if (!seedUtxo) {
+    throw new Error("Wallet has no UTxOs to seed WalletConfig settings");
+  }
+  const tokenName = stringToHex("wallet-settings");
+  const { pubKeyHash } = deserializeAddress(changeAddress);
+  if (!pubKeyHash) {
+    throw new Error("Wallet change address has no payment key hash");
+  }
+
+  const script = settingsTypedScript({
+    seedUtxo: { txHash: seedUtxo.txHash, outputIndex: seedUtxo.outputIndex },
+    proposeAuth: { kind: "key", hash: pubKeyHash },
+    applyAuth: { kind: "key", hash: pubKeyHash },
+    applyDelay: 0,
+    settingsTokenName: tokenName,
+  });
+  const policyId = resolveScriptHash(script.code, script.version);
+  const networkId = networkConfig(params.network).networkId === 1 ? 1 : 0;
+  const parts = launchParts({
+    script,
+    seedUtxo: toMeshUtxo(seedUtxo),
+    datum: {
+      current: walletConfigToData({
+        members: params.members,
+        threshold: params.threshold,
+      }),
+      next: null,
+      nextApply: null,
+    },
+    applyAuth: { kind: "key", hash: pubKeyHash },
+    networkId,
+  });
+  const built = await builder.build(parts, { payer: params.wallet });
+  return {
+    built,
+    policyId,
+    tokenName,
+    address: settingsScriptAddress(script, networkId),
+  };
 }
