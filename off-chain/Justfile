@@ -37,6 +37,12 @@ confirm txhash stake="": _install
 list-buyout txhash ask stake="": _install
     npx tsx src/cli.ts list-buyout {{txhash}} {{ask}} {{stake}}
 
+transfer txhash new_beneficiary stake="": _install
+    npx tsx src/cli.ts transfer {{txhash}} {{new_beneficiary}} {{stake}}
+
+top-up txhash added stake="": _install
+    npx tsx src/cli.ts top-up {{txhash}} {{added}} {{stake}}
+
 cancel-buyout txhash stake="": _install
     npx tsx src/cli.ts cancel-buyout {{txhash}} {{stake}}
 

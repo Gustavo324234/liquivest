@@ -214,12 +214,39 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (cmd === "top-up") {
+    const [txHash, addedLovelace, stakeHash] = args;
+    const s = await findStreamUtxoByTxHash(contract, txHash, stakeHash);
+    const built = await contract.topUp({
+      streamUtxo: s.utxo,
+      addedLovelace: BigInt(addedLovelace),
+    });
+    const outTx = await (await built.sign()).submit();
+    console.log(`Stream topped up: ${outTx.txHash}`);
+    await waitForTx(provider, outTx.txHash);
+    return;
+  }
+
+  if (cmd === "transfer") {
+    const [txHash, newBeneficiaryPkh, stakeHash] = args;
+    const s = await findStreamUtxoByTxHash(contract, txHash, stakeHash);
+    const built = await contract.transferBeneficiary({
+      streamUtxo: s.utxo,
+      newBeneficiary: { kind: "key", hash: newBeneficiaryPkh },
+    });
+    const outTx = await (await built.sign()).submit();
+    console.log(`Beneficiary transferred: ${outTx.txHash}`);
+    await waitForTx(provider, outTx.txHash);
+    return;
+  }
+
   if (cmd === "list-buyout") {
-    const [txHash, askLovelace, stakeHash] = args;
+    const [txHash, askLovelace, stakeHash, deadlineMs] = args;
     const s = await findStreamUtxoByTxHash(contract, txHash, stakeHash);
     const built = await contract.listForBuyout({
       streamUtxo: s.utxo,
       askLovelace: BigInt(askLovelace),
+      deadline: deadlineMs ? Number(deadlineMs) : undefined,
     });
     const outTx = await (await built.sign()).submit();
     console.log(`Listed for buyout: ${outTx.txHash}`);

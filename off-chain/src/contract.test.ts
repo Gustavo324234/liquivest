@@ -40,6 +40,7 @@ describe("LiquiVestContract pure helpers", () => {
       },
       revocable: true,
       buyoutAsk: 90_000_000n,
+      buyoutDeadline: 5_000,
     };
     const data = streamDatumToData(datum);
     expect(data).toBeDefined();

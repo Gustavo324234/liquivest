@@ -71,6 +71,8 @@ export type StreamDatum = {
   schedule: VestingDatum;
   revocable: boolean;
   buyoutAsk: bigint | null;
+  /** POSIX ms; BuyoutStream must complete before it. */
+  buyoutDeadline: number | null;
 };
 
 export type DecodedStream = {
@@ -113,6 +115,7 @@ export function streamDatumToData(d: StreamDatum): Data {
     vestingDatumToData(d.schedule),
     d.revocable ? mConStr1([]) : mConStr0([]),
     d.buyoutAsk !== null ? mConStr0([d.buyoutAsk]) : mConStr1([]),
+    d.buyoutDeadline !== null ? mConStr0([d.buyoutDeadline]) : mConStr1([]),
   ]);
 }
 
@@ -140,10 +143,10 @@ function decodeCredential(value: PlutusJson | undefined): Credential {
 
 export function decodeStreamDatum(datumCbor: string): StreamDatum {
   const json = deserializeDatum<PlutusJson>(datumCbor);
-  if (constrIndex(json) !== 0 || (json.fields?.length ?? 0) < 3) {
+  if (constrIndex(json) !== 0 || (json.fields?.length ?? 0) < 4) {
     throw new Error("Invalid StreamDatum");
   }
-  const [schedJson, revocableJson, buyoutJson] = json.fields!;
+  const [schedJson, revocableJson, buyoutJson, deadlineJson] = json.fields!;
   if (constrIndex(schedJson) !== 0 || (schedJson?.fields?.length ?? 0) < 6) {
     throw new Error("Invalid VestingDatum in StreamDatum");
   }
@@ -175,6 +178,10 @@ export function decodeStreamDatum(datumCbor: string): StreamDatum {
     },
     revocable: revFlag === 1,
     buyoutAsk,
+    buyoutDeadline:
+      constrIndex(deadlineJson) === 0 && deadlineJson?.fields?.[0]?.int !== undefined
+        ? Number(deadlineJson.fields[0].int)
+        : null,
   };
 }
 
@@ -183,10 +190,17 @@ export const streamRedeemer = {
   cancel: (): Data => mConStr1([]),
   revoke: (): Data => mConStr2([]),
   confirmStream: (): Data => mConStr3([]),
-  listForBuyout: (askLovelace: bigint): Data => mConStr(4, [askLovelace]),
+  listForBuyout: (askLovelace: bigint, deadline: number | null = null): Data =>
+    mConStr(4, [
+      askLovelace,
+      deadline !== null ? mConStr0([deadline]) : mConStr1([]),
+    ]),
   cancelBuyout: (): Data => mConStr(5, []),
   buyoutStream: (newBeneficiary: Credential): Data =>
     mConStr(6, [credentialToData(newBeneficiary)]),
+  transferBeneficiary: (newBeneficiary: Credential): Data =>
+    mConStr(7, [credentialToData(newBeneficiary)]),
+  topUp: (addedLovelace: bigint): Data => mConStr(8, [addedLovelace]),
 };
 
 function keyCredentialFromAddress(address: string): Credential {
@@ -309,6 +323,7 @@ export class LiquiVestContract {
       },
       revocable: params.revocable,
       buyoutAsk: null,
+      buyoutDeadline: null,
     };
 
     const parts: PartEntry[] = [
@@ -427,6 +442,7 @@ export class LiquiVestContract {
       ...datum,
       revocable: false,
       buyoutAsk: null,
+      buyoutDeadline: null,
     };
     const parts: PartEntry[] = [
       spend.plutus({
@@ -447,6 +463,8 @@ export class LiquiVestContract {
   async listForBuyout(params: {
     streamUtxo: UTxO;
     askLovelace: bigint;
+    /** Optional POSIX ms offer expiry. */
+    deadline?: number;
   }): Promise<BuiltTx> {
     const { datum } = this.decodeStreamUtxo(params.streamUtxo);
     if (datum.schedule.beneficiary.kind !== "key") {
@@ -456,13 +474,14 @@ export class LiquiVestContract {
     const nextDatum: StreamDatum = {
       ...datum,
       buyoutAsk: params.askLovelace,
+      buyoutDeadline: params.deadline ?? null,
     };
     const parts: PartEntry[] = [
       referenceInput({ utxo: settingsRef.utxo }),
       spend.plutus({
         utxo: params.streamUtxo,
         script: { code: this.streamScript, version: "V3" },
-        redeemer: { data: streamRedeemer.listForBuyout(params.askLovelace) },
+        redeemer: { data: streamRedeemer.listForBuyout(params.askLovelace, params.deadline ?? null) },
       }),
       guard.pubKey({ keyHash: datum.schedule.beneficiary.hash }),
       output({
@@ -482,6 +501,7 @@ export class LiquiVestContract {
     const nextDatum: StreamDatum = {
       ...datum,
       buyoutAsk: null,
+      buyoutDeadline: null,
     };
     const parts: PartEntry[] = [
       spend.plutus({
@@ -493,6 +513,86 @@ export class LiquiVestContract {
       output({
         address: params.streamUtxo.output.address,
         value: params.streamUtxo.output.amount,
+        datum: { type: "inline", data: streamDatumToData(nextDatum) },
+      }),
+    ];
+    return this.builder.build(parts, { payer: this.wallet });
+  }
+
+  async transferBeneficiary(params: {
+    streamUtxo: UTxO;
+    newBeneficiary: Credential;
+  }): Promise<BuiltTx> {
+    const { datum } = this.decodeStreamUtxo(params.streamUtxo);
+    if (datum.schedule.beneficiary.kind !== "key") {
+      throw new Error("Beneficiary must be a verification key");
+    }
+    if (datum.buyoutAsk !== null) {
+      throw new Error("Cancel the buyout listing before transferring");
+    }
+    const nextDatum: StreamDatum = {
+      ...datum,
+      schedule: { ...datum.schedule, beneficiary: params.newBeneficiary },
+    };
+    const parts: PartEntry[] = [
+      spend.plutus({
+        utxo: params.streamUtxo,
+        script: { code: this.streamScript, version: "V3" },
+        redeemer: { data: streamRedeemer.transferBeneficiary(params.newBeneficiary) },
+      }),
+      guard.pubKey({ keyHash: datum.schedule.beneficiary.hash }),
+      output({
+        address: params.streamUtxo.output.address,
+        value: params.streamUtxo.output.amount,
+        datum: { type: "inline", data: streamDatumToData(nextDatum) },
+      }),
+    ];
+    return this.builder.build(parts, { payer: this.wallet });
+  }
+
+  async topUp(params: {
+    streamUtxo: UTxO;
+    addedLovelace: bigint;
+    nowMs?: number;
+  }): Promise<BuiltTx> {
+    const { datum } = this.decodeStreamUtxo(params.streamUtxo);
+    if (datum.schedule.locker.kind !== "key") {
+      throw new Error("Locker must be a verification key for top-up");
+    }
+    if (params.addedLovelace <= 0n) throw new Error("Top-up must be positive");
+    if (datum.buyoutAsk !== null) throw new Error("Stream is listed for buyout");
+    const now = params.nowMs ?? (await chainTime(this.provider));
+    const from = slotStart(this.builder, now);
+    if (!datum.revocable && from >= datum.schedule.startTime) {
+      throw new Error("Top-up only allowed while revocable or before start_time");
+    }
+    const adaIdx = datum.schedule.vesting.findIndex(
+      (a) => a.policyId === "" && a.assetName === "",
+    );
+    if (adaIdx < 0) throw new Error("Stream has no ADA asset to top up");
+    const vesting = datum.schedule.vesting.map((a, i) =>
+      i === adaIdx ? { ...a, total: a.total + params.addedLovelace } : a,
+    );
+    const nextDatum: StreamDatum = {
+      ...datum,
+      schedule: { ...datum.schedule, vesting },
+    };
+    const amount = params.streamUtxo.output.amount.map((a) =>
+      a.unit === "lovelace"
+        ? { ...a, quantity: (BigInt(a.quantity) + params.addedLovelace).toString() }
+        : a,
+    );
+    const parts: PartEntry[] = [
+      spend.plutus({
+        utxo: params.streamUtxo,
+        script: { code: this.streamScript, version: "V3" },
+        redeemer: { data: streamRedeemer.topUp(params.addedLovelace) },
+      }),
+      guard.pubKey({ keyHash: datum.schedule.locker.hash }),
+      validity({ from, until: from + 120_000 }),
+      output({
+        address: params.streamUtxo.output.address,
+        value: amount,
         datum: { type: "inline", data: streamDatumToData(nextDatum) },
       }),
     ];
@@ -528,6 +628,7 @@ export class LiquiVestContract {
       schedule: { ...datum.schedule, beneficiary: newBeneficiary },
       revocable: false,
       buyoutAsk: null,
+      buyoutDeadline: null,
     };
 
     const parts: PartEntry[] = [
@@ -548,6 +649,16 @@ export class LiquiVestContract {
         datum: { type: "inline", data: streamDatumToData(nextDatum) },
       }),
     ];
+
+    if (datum.buyoutDeadline !== null) {
+      const now = await chainTime(this.provider);
+      const from = slotStart(this.builder, now);
+      const until = Math.min(from + 120_000, datum.buyoutDeadline);
+      if (until <= from) {
+        throw new Error("Buyout offer has expired");
+      }
+      parts.push(validity({ from, until }));
+    }
 
     if (fee > 0n) {
       parts.push(

@@ -196,6 +196,7 @@ export class SmartWalletTreasury {
       },
       revocable: params.revocable,
       buyoutAsk: null,
+      buyoutDeadline: null,
     };
 
     const walletDatum: WalletDatum = {
