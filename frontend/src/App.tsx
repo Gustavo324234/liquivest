@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+﻿import { useCallback, useEffect, useMemo, useState } from "react";
 import { BrowserWallet, deserializeAddress } from "@meshsdk/core";
 import {
   computeBuyoutSplit,
@@ -10,6 +10,7 @@ import {
   type SettingsState,
 } from "liquivest-off-chain";
 import { createFrontendProvider } from "./provider.ts";
+import { useI18n } from "./i18n.tsx";
 
 const cardStyle: React.CSSProperties = {
   background: "#131a2f",
@@ -42,6 +43,7 @@ const inputStyle: React.CSSProperties = {
 type FilterMode = "all" | "payer" | "beneficiary" | "buyout";
 
 export default function App() {
+  const { lang, setLang, t } = useI18n();
   const { provider, label: providerLabel, network } = useMemo(
     () => createFrontendProvider(),
     [],
@@ -62,6 +64,7 @@ export default function App() {
   const [settingsState, setSettingsState] = useState<SettingsState | null>(null);
   const [streams, setStreams] = useState<DecodedStream[]>([]);
   const [filter, setFilter] = useState<FilterMode>("all");
+  const [lookupStakeHash, setLookupStakeHash] = useState("");
 
   // Create stream form
   const [benAddr, setBenAddr] = useState("");
@@ -113,13 +116,17 @@ export default function App() {
       // Settings not yet indexed
     }
     try {
+      const extraStake = lookupStakeHash.trim().toLowerCase();
+      const stakeHashes = [stakeHash, extraStake].filter(
+        (v, i, arr): v is string => Boolean(v) && arr.indexOf(v) === i,
+      );
       const baseStreams = await contract.fetchStreams();
-      const stakedStreams = stakeHash
-        ? await contract.fetchStreams(stakeHash)
-        : [];
+      const stakedLists = await Promise.all(
+        stakeHashes.map((sh) => contract.fetchStreams(sh)),
+      );
       const seen = new Set<string>();
       const merged: DecodedStream[] = [];
-      for (const item of [...stakedStreams, ...baseStreams]) {
+      for (const item of [...stakedLists.flat(), ...baseStreams]) {
         const key = `${item.utxo.input.txHash}#${item.utxo.input.outputIndex}`;
         if (!seen.has(key)) {
           seen.add(key);
@@ -130,7 +137,7 @@ export default function App() {
     } catch {
       // Ignore transient fetch errors
     }
-  }, [contract, settingsClient, stakeHash]);
+  }, [contract, settingsClient, stakeHash, lookupStakeHash]);
 
   useEffect(() => {
     refreshData();
@@ -138,7 +145,7 @@ export default function App() {
 
   async function connectWallet() {
     setBusy(true);
-    setStatusMsg("Connecting wallet...");
+    setStatusMsg(t.connectingWallet);
     try {
       const bw = await BrowserWallet.enable(selectedWallet);
       const netId = await bw.getNetworkId();
@@ -149,11 +156,7 @@ export default function App() {
       setAddress(addr);
       setPkh(info.pubKeyHash);
       setStakeHash(info.stakeCredentialHash);
-      setStatusMsg(
-        netId === 0
-          ? `Connected ${selectedWallet} (Preprod)`
-          : "Warning: Wallet is not on Preprod (networkId !== 0)",
-      );
+      setStatusMsg(netId === 0 ? t.connected(selectedWallet) : t.walletNotPreprod);
     } catch (e) {
       setStatusMsg(e instanceof Error ? e.message : String(e));
     } finally {
@@ -161,23 +164,31 @@ export default function App() {
     }
   }
 
+  function friendlyError(err: unknown): string {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (/lovelace are missing|no UTxOs are given for the payer/i.test(msg)) {
+      return t.missingGas;
+    }
+    return msg;
+  }
+
   async function submitBuiltTx(
     label: string,
     buildFn: () => Promise<{ sign: () => Promise<unknown>; submit: () => Promise<unknown>; txHash: string }>,
   ) {
     setBusy(true);
-    setStatusMsg(`${label}: building transaction...`);
+    setStatusMsg(t.buildingTx(label));
     try {
       const built = await buildFn();
-      setStatusMsg(`${label}: awaiting CIP-30 signature...`);
+      setStatusMsg(t.awaitingSignature(label));
       await built.sign();
       await built.submit();
       const txHash = built.txHash;
       setLastTxHash(txHash);
-      setStatusMsg(`${label}: submitted ${txHash.slice(0, 12)}...`);
+      setStatusMsg(t.submitted(label, txHash));
       setTimeout(refreshData, 4000);
     } catch (e) {
-      setStatusMsg(`${label} failed: ${e instanceof Error ? e.message : String(e)}`);
+      setStatusMsg(t.txFailed(label, friendlyError(e)));
     } finally {
       setBusy(false);
     }
@@ -186,7 +197,7 @@ export default function App() {
   async function handleInitSettings() {
     if (!wallet) return;
     setBusy(true);
-    setStatusMsg("Launching ProtocolSettings (30 bps)...");
+    setStatusMsg(t.launchingSettings);
     try {
       const { built, deployment: dep } = await launchSettings({
         provider,
@@ -201,7 +212,7 @@ export default function App() {
       localStorage.setItem("liquivest_settings_deployment", JSON.stringify(dep));
       setDeployment(dep);
       setLastTxHash(txHash);
-      setStatusMsg(`Settings launched: ${txHash}`);
+      setStatusMsg(t.settingsLaunched(txHash));
     } catch (e) {
       setStatusMsg(e instanceof Error ? e.message : String(e));
     } finally {
@@ -212,7 +223,7 @@ export default function App() {
   async function handleTogglePause() {
     if (!settingsClient || !settingsState) return;
     const nextPaused = !settingsState.paused;
-    await submitBuiltTx(nextPaused ? "Propose Pause" : "Propose Unpause", async () => {
+    await submitBuiltTx(nextPaused ? t.actionProposePause : t.actionProposeUnpause, async () => {
       const { built } = await settingsClient.proposePaused(nextPaused);
       return built;
     });
@@ -220,7 +231,56 @@ export default function App() {
 
   async function handleApplySettings() {
     if (!settingsClient) return;
-    await submitBuiltTx("Apply Settings", () => settingsClient.apply());
+    await submitBuiltTx(t.actionApplySettings, () => settingsClient.apply());
+  }
+
+  function vestedAmount(total: bigint, start: number, end: number, now: number): bigint {
+    if (now <= start) return 0n;
+    if (now >= end) return total;
+    const duration = BigInt(end - start);
+    if (duration <= 0n) return total;
+    const elapsed = BigInt(now - start);
+    return (total * elapsed) / duration;
+  }
+
+  async function handleClaimStream(stream: DecodedStream) {
+    if (!contract) return;
+    const { datum, lovelace } = stream;
+    const start = datum.schedule.startTime;
+    const end = datum.schedule.endTime;
+    const now = Date.now();
+    const total = datum.schedule.vesting.find((a) => a.policyId === "" && a.assetName === "")?.total ?? lovelace;
+    const claimable = vestedAmount(total, start, end, now > end ? end : now);
+    const remaining = total - claimable;
+    const totalAda = (Number(total) / 1_000_000).toFixed(2);
+    const claimableAda = (Number(claimable) / 1_000_000).toFixed(2);
+    const remainingAda = (Number(remaining) / 1_000_000).toFixed(2);
+    const ok = window.confirm(
+      t.actionClaim +
+        ":\n" +
+        t.claimableNow +
+        ": " +
+        claimableAda +
+        " ADA\n" +
+        t.remaining +
+        ": " +
+        remainingAda +
+        " ADA\n" +
+        t.total +
+        ": " +
+        totalAda +
+        " ADA\n\n" +
+        t.gasHint,
+    );
+    if (!ok) return;
+    await submitBuiltTx(t.actionClaim, () => contract.claimStream({ streamUtxo: stream.utxo }));
+  }
+
+  async function handleBatchClaim(claimableStreams: DecodedStream[]) {
+    if (!contract || claimableStreams.length === 0) return;
+    await submitBuiltTx(`${t.claimAll} (${claimableStreams.length})`, () =>
+      contract.claimStreams({ streamUtxos: claimableStreams.map((s) => s.utxo) }),
+    );
   }
 
   async function handleCreateStream(e: React.FormEvent) {
@@ -229,7 +289,7 @@ export default function App() {
     const now = Date.now();
     const durationMs = Number(durationMin) * 60_000;
     const amountLovelace = BigInt(Math.floor(Number(amountAda) * 1_000_000));
-    await submitBuiltTx("Create Stream", () =>
+    await submitBuiltTx(t.actionCreateStream, () =>
       contract.createStream({
         beneficiaryAddress: benAddr.trim(),
         amountLovelace,
@@ -257,22 +317,32 @@ export default function App() {
         <div>
           <h1 style={{ margin: 0, fontSize: 22 }}>LiquiVest</h1>
           <div style={{ fontSize: 13, color: "#94a3b8" }}>
-            Provider: <strong>{providerLabel}</strong> |{" "}
+            {t.provider}: <strong>{providerLabel}</strong> |{" "}
             {settingsState ? (
               <>
-                Protocol:{" "}
+                {t.protocol}:{" "}
                 <strong style={{ color: settingsState.paused ? "#f87171" : "#4ade80" }}>
-                  {settingsState.paused ? "PAUSED" : "LIVE"}
+                  {settingsState.paused ? t.paused : t.live}
                 </strong>{" "}
-                | Fee: {(settingsState.current.buyoutFeeBps / 100).toFixed(2)}% (1.5 ADA min)
+                | {t.fee}: {(settingsState.current.buyoutFeeBps / 100).toFixed(2)}% (1.5 ADA min)
               </>
             ) : (
-              "Settings: not initialized"
+              t.settingsNotInitialized
             )}
           </div>
         </div>
 
         <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+          <select
+            value={lang}
+            onChange={(e) => setLang(e.target.value as "en" | "es")}
+            style={{ ...inputStyle, width: 90 }}
+            aria-label={t.language}
+            title={t.language}
+          >
+            <option value="en">EN</option>
+            <option value="es">ES</option>
+          </select>
           <select
             value={selectedWallet}
             onChange={(e) => setSelectedWallet(e.target.value)}
@@ -283,21 +353,21 @@ export default function App() {
             ))}
           </select>
           <button style={btnStyle} onClick={connectWallet} disabled={busy}>
-            {address ? `${address.slice(0, 12)}...${address.slice(-6)}` : "Connect Wallet"}
+            {address ? `${address.slice(0, 12)}...${address.slice(-6)}` : t.connectWallet}
           </button>
           {wallet && !deployment && (
             <button style={{ ...btnStyle, background: "#059669" }} onClick={handleInitSettings} disabled={busy}>
-              Init Settings
+              {t.initSettings}
             </button>
           )}
           {wallet && settingsState && (
             <>
               <button style={{ ...btnStyle, background: "#d97706" }} onClick={handleTogglePause} disabled={busy}>
-                {settingsState.paused ? "Propose Unpause" : "Propose Pause"}
+                {settingsState.paused ? t.proposeUnpause : t.proposePause}
               </button>
               {settingsState.pending && (
                 <button style={{ ...btnStyle, background: "#059669" }} onClick={handleApplySettings} disabled={busy}>
-                  Apply Pending
+                  {t.applyPending}
                 </button>
               )}
             </>
@@ -307,7 +377,7 @@ export default function App() {
 
       {!networkOk && (
         <div style={{ ...cardStyle, borderColor: "#ef4444", color: "#fca5a5" }}>
-          Connected wallet is not on Cardano Preprod (networkId !== 0). Please switch to Preprod.
+          {t.networkWarning}
         </div>
       )}
 
@@ -321,7 +391,7 @@ export default function App() {
               rel="noreferrer"
               style={{ color: "#60a5fa", marginLeft: 8 }}
             >
-              View on Cardanoscan
+              {t.viewOnCardanoscan}
             </a>
           )}
         </div>
@@ -329,10 +399,10 @@ export default function App() {
 
       {/* Create Stream Form */}
       <form onSubmit={handleCreateStream} style={cardStyle}>
-        <h2 style={{ marginTop: 0, fontSize: 17 }}>Create Vesting Stream</h2>
+        <h2 style={{ marginTop: 0, fontSize: 17 }}>{t.createVestingStream}</h2>
         <div style={{ display: "grid", gridTemplateColumns: "2fr 1fr 1fr", gap: 12 }}>
           <div>
-            <label style={{ fontSize: 12, color: "#94a3b8" }}>Beneficiary Address (Preprod)</label>
+            <label style={{ fontSize: 12, color: "#94a3b8" }}>{t.beneficiaryAddress}</label>
             <input
               style={inputStyle}
               placeholder="addr_test1..."
@@ -342,7 +412,7 @@ export default function App() {
             />
           </div>
           <div>
-            <label style={{ fontSize: 12, color: "#94a3b8" }}>Amount (ADA)</label>
+            <label style={{ fontSize: 12, color: "#94a3b8" }}>{t.amountAda}</label>
             <input
               style={inputStyle}
               type="number"
@@ -354,7 +424,7 @@ export default function App() {
             />
           </div>
           <div>
-            <label style={{ fontSize: 12, color: "#94a3b8" }}>Duration (min)</label>
+            <label style={{ fontSize: 12, color: "#94a3b8" }}>{t.durationMin}</label>
             <div style={{ display: "flex", gap: 6 }}>
               <input
                 style={inputStyle}
@@ -381,23 +451,23 @@ export default function App() {
         <div style={{ display: "flex", gap: 20, marginTop: 12, alignItems: "center", flexWrap: "wrap" }}>
           <label style={{ fontSize: 13, display: "flex", gap: 6, alignItems: "center" }}>
             <input type="checkbox" checked={revocable} onChange={(e) => setRevocable(e.target.checked)} />
-            Revocable (Escrow / Fair Clawback)
+            {t.revocableEscrow}
           </label>
           <label style={{ fontSize: 13, display: "flex", gap: 6, alignItems: "center" }}>
             <input type="checkbox" checked={preserveStake} onChange={(e) => setPreserveStake(e.target.checked)} />
-            Preserve Treasury StakeCredential
+            {t.preserveStake}
           </label>
           <button type="submit" style={btnStyle} disabled={!contract || busy}>
-            Create Stream
+            {t.createStream}
           </button>
         </div>
       </form>
 
       {/* Streams Table + Factoring Market */}
       <div style={cardStyle}>
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12 }}>
-          <h2 style={{ margin: 0, fontSize: 17 }}>On-Chain Streams & Factoring Market</h2>
-          <div style={{ display: "flex", gap: 6 }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12, gap: 12, flexWrap: "wrap" }}>
+          <h2 style={{ margin: 0, fontSize: 17 }}>{t.marketTitle}</h2>
+          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
             {(["all", "payer", "beneficiary", "buyout"] as FilterMode[]).map((f) => (
               <button
                 key={f}
@@ -409,18 +479,99 @@ export default function App() {
                   background: filter === f ? "#2563eb" : "#1e293b",
                 }}
               >
-                {f === "all" ? "All" : f === "payer" ? "As Payer" : f === "beneficiary" ? "As Beneficiary" : "Listed for Buyout"}
+                {f === "all" ? t.all : f === "payer" ? t.asPayer : f === "beneficiary" ? t.asBeneficiary : t.listedForBuyout}
               </button>
             ))}
             <button onClick={refreshData} style={{ ...btnStyle, padding: "6px 10px", fontSize: 12, background: "#334155" }}>
-              Refresh
+              {t.refresh}
             </button>
           </div>
         </div>
+        <div style={{ display: "flex", gap: 8, marginBottom: 12, flexWrap: "wrap", alignItems: "center" }}>
+          <input
+            style={{ ...inputStyle, flex: "1 1 320px", minWidth: 260 }}
+            placeholder={t.extraStakePlaceholder}
+            value={lookupStakeHash}
+            onChange={(e) => setLookupStakeHash(e.target.value)}
+          />
+          <button
+            style={{ ...btnStyle, padding: "6px 10px", fontSize: 12, background: "#475569" }}
+            onClick={() => setLookupStakeHash(stakeHash ?? "")}
+            disabled={!stakeHash}
+          >
+            {t.useConnectedStakeHash}
+          </button>
+        </div>
+
+        {streams.length > 0 && (() => {
+          const tvlLovelace = streams.reduce((acc, s) => acc + s.lovelace, 0n);
+          const listed = streams.filter((s) => s.datum.buyoutAsk !== null);
+          const vestedLovelace = streams.reduce((acc, s) => {
+            const total =
+              s.datum.schedule.vesting.find((a) => a.policyId === "" && a.assetName === "")?.total ??
+              s.lovelace;
+            return (
+              acc +
+              vestedAmount(
+                total,
+                s.datum.schedule.startTime,
+                s.datum.schedule.endTime,
+                nowMs > s.datum.schedule.endTime ? s.datum.schedule.endTime : nowMs,
+              )
+            );
+          }, 0n);
+          const cardStyle: React.CSSProperties = {
+            background: "#0f172a",
+            border: "1px solid #1e293b",
+            borderRadius: 8,
+            padding: "10px 12px",
+          };
+          return (
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))", gap: 10, marginBottom: 14 }}>
+              <div style={cardStyle}>
+                <div style={{ fontSize: 11, color: "#94a3b8" }}>{t.metricsTvl}</div>
+                <div style={{ fontSize: 18, fontWeight: 700 }}>{(Number(tvlLovelace) / 1_000_000).toFixed(2)} ADA</div>
+              </div>
+              <div style={cardStyle}>
+                <div style={{ fontSize: 11, color: "#94a3b8" }}>{t.metricsActive}</div>
+                <div style={{ fontSize: 18, fontWeight: 700 }}>{streams.length}</div>
+              </div>
+              <div style={cardStyle}>
+                <div style={{ fontSize: 11, color: "#94a3b8" }}>{t.metricsListed}</div>
+                <div style={{ fontSize: 18, fontWeight: 700 }}>{listed.length}</div>
+              </div>
+              <div style={cardStyle}>
+                <div style={{ fontSize: 11, color: "#94a3b8" }}>{t.metricsVested}</div>
+                <div style={{ fontSize: 18, fontWeight: 700 }}>{(Number(vestedLovelace) / 1_000_000).toFixed(2)} ADA</div>
+              </div>
+            </div>
+          );
+        })()}
+
+        {(() => {
+          const claimableStreams = filteredStreams.filter(
+            (s) =>
+              s.datum.schedule.beneficiary.kind === "key" &&
+              (!s.datum.buyoutAsk || nowMs >= s.datum.schedule.endTime),
+          );
+          if (claimableStreams.length < 2) return null;
+          return (
+            <div style={{ marginBottom: 10 }}>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void handleBatchClaim(claimableStreams)}
+                style={{ background: "#0f766e", color: "white", border: "none", borderRadius: 6, padding: "6px 12px", cursor: "pointer", fontWeight: 600 }}
+              >
+                {t.claimAll} ({claimableStreams.length})
+              </button>
+            </div>
+          );
+        })()}
 
         {filteredStreams.length === 0 ? (
           <div style={{ color: "#94a3b8", fontSize: 14 }}>
-            {contract ? "No active streams found." : "Connect wallet and initialize Settings to view streams."}
+            {contract ? t.noStreams : t.connectToView}
           </div>
         ) : (
           <div style={{ display: "grid", gap: 10 }}>
@@ -440,22 +591,34 @@ export default function App() {
                   <div style={{ display: "flex", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
                     <div>
                       <strong>{totalAda.toFixed(2)} ADA</strong>{" "}
-                      <span style={{ fontSize: 12, color: "#94a3b8" }}>({pct.toFixed(0)}% vested)</span>{" "}
+                      <span style={{ fontSize: 12, color: "#94a3b8" }}>({pct.toFixed(0)}% {t.vested})</span>{" "}
                       <span style={{ fontSize: 12, padding: "2px 6px", borderRadius: 4, background: s.datum.revocable ? "#78350f" : "#14532d" }}>
-                        {s.datum.revocable ? "Revocable" : "Confirmed"}
+                        {s.datum.revocable ? t.revocable : t.confirmed}
                       </span>
                       {askAda !== null && (
                         <span style={{ fontSize: 12, marginLeft: 6, padding: "2px 6px", borderRadius: 4, background: "#1e3a8a" }}>
-                          For Sale @ {askAda} ADA ({discountPct}% discount)
+                          {t.forSale(String(askAda), discountPct ?? "0.0")}
                         </span>
                       )}
                     </div>
                     <div style={{ fontSize: 12, color: "#64748b" }}>{id.slice(0, 18)}...</div>
                   </div>
 
+                  {(() => {
+                    const total = s.datum.schedule.vesting.find((a) => a.policyId === "" && a.assetName === "")?.total ?? s.lovelace;
+                    const claimable = vestedAmount(total, s.datum.schedule.startTime, s.datum.schedule.endTime, nowMs > s.datum.schedule.endTime ? s.datum.schedule.endTime : nowMs);
+                    const remaining = total - claimable;
+                    return (
+                      <div style={{ fontSize: 12, color: "#94a3b8", marginTop: 6, display: "flex", gap: 12, flexWrap: "wrap" }}>
+                        <span>{t.claimableNow}: <strong style={{ color: "#e5e7eb" }}>{(Number(claimable) / 1_000_000).toFixed(2)} ADA</strong></span>
+                        <span>{t.remaining}: <strong style={{ color: "#e5e7eb" }}>{(Number(remaining) / 1_000_000).toFixed(2)} ADA</strong></span>
+                      </div>
+                    );
+                  })()}
+
                   {split && (
                     <div style={{ fontSize: 12, color: "#94a3b8", marginTop: 4 }}>
-                      Buyout split: Seller {(Number(split.sellerNet) / 1e6).toFixed(2)} ADA | Protocol Fee {(Number(split.fee) / 1e6).toFixed(2)} ADA
+                      {t.buyoutSplit((Number(split.sellerNet) / 1e6).toFixed(2), (Number(split.fee) / 1e6).toFixed(2))}
                     </div>
                   )}
 
@@ -463,28 +626,28 @@ export default function App() {
                     <button
                       style={{ ...btnStyle, padding: "6px 10px", fontSize: 12 }}
                       disabled={busy || !contract}
-                      onClick={() => submitBuiltTx("Claim", () => contract!.claimStream({ streamUtxo: s.utxo }))}
+                      onClick={() => void handleClaimStream(s)}
                     >
-                      Claim Accrued
+                      {t.claimAccrued}
                     </button>
                     {s.datum.revocable && (
                       <>
                         <button
                           style={{ ...btnStyle, padding: "6px 10px", fontSize: 12, background: "#059669" }}
                           disabled={busy || !contract}
-                          onClick={() => submitBuiltTx("Confirm", () => contract!.confirmStream({ streamUtxo: s.utxo }))}
+                          onClick={() => submitBuiltTx(t.actionConfirm, () => contract!.confirmStream({ streamUtxo: s.utxo }))}
                         >
-                          Confirm Irrevocable
+                          {t.confirmIrrevocable}
                         </button>
                         <button
                           style={{ ...btnStyle, padding: "6px 10px", fontSize: 12, background: "#dc2626" }}
                           disabled={busy || !contract}
                           onClick={() => {
-                            const ben = prompt("Beneficiary address for Fair Clawback payout:", address);
-                            if (ben) submitBuiltTx("Revoke", () => contract!.revokeStream({ streamUtxo: s.utxo, beneficiaryAddress: ben }));
+                            const ben = prompt(t.promptBeneficiaryClawback, address);
+                            if (ben) submitBuiltTx(t.actionRevoke, () => contract!.revokeStream({ streamUtxo: s.utxo, beneficiaryAddress: ben }));
                           }}
                         >
-                          Fair Revoke
+                          {t.fairRevoke}
                         </button>
                       </>
                     )}
@@ -493,18 +656,68 @@ export default function App() {
                         style={{ ...btnStyle, padding: "6px 10px", fontSize: 12, background: "#7c3aed" }}
                         disabled={busy || !contract}
                         onClick={() => {
-                          const ask = prompt("Ask price in ADA (min 5):", String(Math.max(5, Math.floor(totalAda * 0.9))));
+                          const ask = prompt(t.promptAskPrice, String(Math.max(5, Math.floor(totalAda * 0.9))));
                           if (ask) {
-                            submitBuiltTx("List for Buyout", () =>
+                            const hours = prompt(t.promptDeadlineHours, "");
+                            const deadline =
+                              hours && Number(hours) > 0
+                                ? Date.now() + Math.floor(Number(hours) * 3_600_000)
+                                : undefined;
+                            submitBuiltTx(t.actionListBuyout, () =>
                               contract!.listForBuyout({
                                 streamUtxo: s.utxo,
                                 askLovelace: BigInt(Math.floor(Number(ask) * 1_000_000)),
+                                deadline,
                               }),
                             );
                           }
                         }}
                       >
-                        List for Buyout
+                        {t.listForBuyout}
+                      </button>
+                    )}
+                    {(s.datum.revocable || nowMs < s.datum.schedule.startTime) && s.datum.buyoutAsk === null && (
+                      <button
+                        style={{ ...btnStyle, padding: "6px 10px", fontSize: 12, background: "#d97706" }}
+                        disabled={busy || !contract}
+                        onClick={() => {
+                          const ada = prompt(t.promptTopUpAda, "10");
+                          const lovelace = ada ? BigInt(Math.floor(Number(ada) * 1_000_000)) : 0n;
+                          if (lovelace <= 0n) return;
+                          submitBuiltTx(t.actionTopUp, () =>
+                            contract!.topUp({ streamUtxo: s.utxo, addedLovelace: lovelace }),
+                          );
+                        }}
+                      >
+                        {t.topUp}
+                      </button>
+                    )}
+                    {s.datum.buyoutAsk === null && (
+                      <button
+                        style={{ ...btnStyle, padding: "6px 10px", fontSize: 12, background: "#0ea5e9" }}
+                        disabled={busy || !contract}
+                        onClick={() => {
+                          const to = prompt(t.promptNewBeneficiary, "");
+                          if (!to) return;
+                          let hash: string | undefined;
+                          try {
+                            hash = deserializeAddress(to.trim()).pubKeyHash;
+                          } catch {
+                            hash = undefined;
+                          }
+                          if (!hash) {
+                            alert(t.invalidAddress);
+                            return;
+                          }
+                          submitBuiltTx(t.actionTransfer, () =>
+                            contract!.transferBeneficiary({
+                              streamUtxo: s.utxo,
+                              newBeneficiary: { kind: "key", hash: hash! },
+                            }),
+                          );
+                        }}
+                      >
+                        {t.transferBeneficiary}
                       </button>
                     )}
                     {s.datum.buyoutAsk !== null && (
@@ -512,18 +725,18 @@ export default function App() {
                         <button
                           style={{ ...btnStyle, padding: "6px 10px", fontSize: 12, background: "#475569" }}
                           disabled={busy || !contract}
-                          onClick={() => submitBuiltTx("Cancel Listing", () => contract!.cancelBuyout({ streamUtxo: s.utxo }))}
+                          onClick={() => submitBuiltTx(t.actionCancelListing, () => contract!.cancelBuyout({ streamUtxo: s.utxo }))}
                         >
-                          Cancel Listing
+                          {t.cancelListing}
                         </button>
                         <button
                           style={{ ...btnStyle, padding: "6px 10px", fontSize: 12, background: "#059669" }}
                           disabled={busy || !contract}
                           onClick={() => {
-                            const seller = prompt("Seller address:", address);
-                            const collector = prompt("Fee collector address:", address);
+                            const seller = prompt(t.promptSellerAddress, address);
+                            const collector = prompt(t.promptFeeCollectorAddress, address);
                             if (seller && collector) {
-                              submitBuiltTx("Buyout Stream", () =>
+                              submitBuiltTx(t.actionBuyout, () =>
                                 contract!.buyoutStream({
                                   streamUtxo: s.utxo,
                                   sellerAddress: seller,
@@ -533,7 +746,7 @@ export default function App() {
                             }
                           }}
                         >
-                          Buy Stream Now
+                          {t.buyStreamNow}
                         </button>
                       </>
                     )}

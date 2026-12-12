@@ -95,9 +95,11 @@ export function loadProviderEnv(
     provider = { kind: "yaci", url: indexerUrl, adminUrl: adminUrl || undefined };
   } else if ((process.env.DEMETER_API_KEY ?? "").trim()) {
     const apiKey = (process.env.DEMETER_API_KEY ?? "").trim();
+    const customUrl = (process.env.DEMETER_BLOCKFROST_URL ?? "").trim().replace(/\/+$/, "");
     provider = {
       kind: "blockfrost",
-      url: demeterUrl(network, apiKey),
+      url: customUrl || demeterUrl(network, apiKey),
+      projectId: customUrl ? apiKey : undefined,
     };
   } else if ((process.env.BLOCKFROST_API_KEY ?? "").trim()) {
     const projectId = (process.env.BLOCKFROST_API_KEY ?? "").trim();
@@ -161,7 +163,22 @@ export function createProvider(config: ProviderConfig): ChainProvider {
       : new KoiosProvider(network);
   }
   if (config.url) {
-    return new BlockfrostProvider(config.url);
+    const bf = new BlockfrostProvider(config.url);
+    if (config.projectId) {
+      const p = bf as unknown as {
+        _axiosInstance?: { defaults?: { headers?: Record<string, unknown> & { common?: Record<string, unknown> } } };
+      };
+      const headers = p._axiosInstance?.defaults?.headers;
+      if (headers) {
+        headers["dmtr-api-key"] = config.projectId;
+        headers["project_id"] = config.projectId;
+        if (headers.common) {
+          headers.common["dmtr-api-key"] = config.projectId;
+          headers.common["project_id"] = config.projectId;
+        }
+      }
+    }
+    return bf;
   }
   return new BlockfrostProvider(config.projectId ?? "");
 }
@@ -190,16 +207,16 @@ export async function resolveNetwork(
   } catch {
     // No genesis endpoint (Yaci Store): keep the devnet default of 1 s slots.
   }
-  const block = await provider.get("blocks/latest");
-  const slot = Number(block?.slot);
-  const time = Number(block?.time);
-  if (!Number.isFinite(slot) || !Number.isFinite(time)) {
+  const latest = await provider.fetchLatestBlock();
+  const slot = Number(latest?.slot);
+  const timeSec = Number(latest?.time);
+  if (!Number.isFinite(slot) || !Number.isFinite(timeSec)) {
     throw new Error("The devnet returned no latest block to derive its slot timing");
   }
   return customNetwork({
     name: "devnet",
     magic,
-    systemStart: time * 1000 - slot * slotLengthMs,
+    systemStart: timeSec * 1000 - slot * slotLengthMs,
     slotLengthMs,
     epochLength,
   });

@@ -201,6 +201,8 @@ export const streamRedeemer = {
   transferBeneficiary: (newBeneficiary: Credential): Data =>
     mConStr(7, [credentialToData(newBeneficiary)]),
   topUp: (addedLovelace: bigint): Data => mConStr(8, [addedLovelace]),
+  acceptOffer: (priceLovelace: bigint, buyer: Credential): Data =>
+    mConStr(9, [priceLovelace, credentialToData(buyer)]),
 };
 
 function keyCredentialFromAddress(address: string): Credential {
@@ -374,6 +376,60 @@ export class LiquiVestContract {
           datum: { type: "inline", data: streamDatumToData(datum) },
         }),
       );
+    }
+
+    return this.builder.build(parts, { payer: this.wallet });
+  }
+
+  async claimStreams(params: {
+    streamUtxos: UTxO[];
+    validFromMs?: number;
+  }): Promise<BuiltTx> {
+    if (params.streamUtxos.length === 0) {
+      throw new Error("At least one stream UTxO is required for batch claim");
+    }
+    const rawNow = params.validFromMs ?? (await chainTime(this.provider));
+    const alignedStart = slotStart(this.builder, rawNow);
+
+    const parts: PartEntry[] = [
+      validity({ from: alignedStart, until: alignedStart + 180_000 }),
+    ];
+    const seenSigners = new Set<string>();
+
+    for (const streamUtxo of params.streamUtxos) {
+      const { datum, lovelace } = this.decodeStreamUtxo(streamUtxo);
+      if (datum.schedule.beneficiary.kind !== "key") {
+        throw new Error("Beneficiary must be a verification key for direct claim");
+      }
+      if (!seenSigners.has(datum.schedule.beneficiary.hash)) {
+        seenSigners.add(datum.schedule.beneficiary.hash);
+        parts.push(guard.pubKey({ keyHash: datum.schedule.beneficiary.hash }));
+      }
+      parts.push(
+        spend.plutus({
+          utxo: streamUtxo,
+          script: { code: this.streamScript, version: "V3" },
+          redeemer: { data: streamRedeemer.claim() },
+        }),
+      );
+      if (alignedStart < datum.schedule.endTime) {
+        const asset = datum.schedule.vesting[0];
+        const vested = vestedQuantity(
+          asset.total,
+          datum.schedule.startTime,
+          datum.schedule.endTime,
+          alignedStart,
+        );
+        const remaining = asset.total - vested;
+        const contLovelace = remaining < lovelace ? remaining : lovelace;
+        parts.push(
+          output({
+            address: streamUtxo.output.address,
+            value: [{ unit: "lovelace", quantity: contLovelace.toString() }],
+            datum: { type: "inline", data: streamDatumToData(datum) },
+          }),
+        );
+      }
     }
 
     return this.builder.build(parts, { payer: this.wallet });
@@ -659,6 +715,74 @@ export class LiquiVestContract {
       }
       parts.push(validity({ from, until }));
     }
+
+    if (fee > 0n) {
+      parts.push(
+        output({
+          address: params.feeCollectorAddress,
+          value: [{ unit: "lovelace", quantity: fee.toString() }],
+          datum: { type: "inline", data: ownRefData },
+        }),
+      );
+    }
+
+    return this.builder.build(parts, { payer: this.wallet });
+  }
+
+  async acceptOffer(params: {
+    streamUtxo: UTxO;
+    priceLovelace: bigint;
+    sellerAddress: string;
+    feeCollectorAddress: string;
+    buyerKeyHash: string;
+    buyoutFeeBps?: number;
+  }): Promise<BuiltTx> {
+    const { datum, lovelace } = this.decodeStreamUtxo(params.streamUtxo);
+    if (datum.revocable) {
+      throw new Error("Only irrevocable streams can be sold");
+    }
+    if (datum.schedule.beneficiary.kind !== "key") {
+      throw new Error("Beneficiary must be a verification key");
+    }
+    const settingsRef = await this.fetchSettingsRef();
+    const { fee, sellerNet } = computeBuyoutSplit(
+      params.priceLovelace,
+      params.buyoutFeeBps ?? 30,
+    );
+
+    const ownRefData = mOutputReference(
+      params.streamUtxo.input.txHash,
+      params.streamUtxo.input.outputIndex,
+    );
+    const buyerCred: Credential = { kind: "key", hash: params.buyerKeyHash };
+
+    const nextDatum: StreamDatum = {
+      schedule: { ...datum.schedule, beneficiary: buyerCred },
+      revocable: false,
+      buyoutAsk: null,
+      buyoutDeadline: null,
+    };
+
+    const parts: PartEntry[] = [
+      referenceInput({ utxo: settingsRef.utxo }),
+      spend.plutus({
+        utxo: params.streamUtxo,
+        script: { code: this.streamScript, version: "V3" },
+        redeemer: { data: streamRedeemer.acceptOffer(params.priceLovelace, buyerCred) },
+      }),
+      guard.pubKey({ keyHash: datum.schedule.beneficiary.hash }),
+      guard.pubKey({ keyHash: params.buyerKeyHash }),
+      output({
+        address: params.streamUtxo.output.address,
+        value: [{ unit: "lovelace", quantity: lovelace.toString() }],
+        datum: { type: "inline", data: streamDatumToData(nextDatum) },
+      }),
+      output({
+        address: params.sellerAddress,
+        value: [{ unit: "lovelace", quantity: sellerNet.toString() }],
+        datum: { type: "inline", data: ownRefData },
+      }),
+    ];
 
     if (fee > 0n) {
       parts.push(

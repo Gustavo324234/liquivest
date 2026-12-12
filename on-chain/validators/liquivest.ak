@@ -32,6 +32,7 @@ pub type StreamRedeemer {
   BuyoutStream { new_beneficiary: Credential }
   TransferBeneficiary { new_beneficiary: Credential }
   TopUp { added_lovelace: Int }
+  AcceptOffer { price_lovelace: Int, buyer: Credential }
 }
 
 /// Ensures exactly one input from this script (own_ref) is spent and
@@ -430,6 +431,85 @@ validator stream(
 
         let next_schedule =
           VestingDatum { ..datum.schedule, beneficiary: new_beneficiary }
+        expect_single_continuation(
+          tx,
+          own_ref,
+          own_input,
+          StreamDatum {
+            schedule: next_schedule,
+            revocable: False,
+            buyout_ask: None,
+            buyout_deadline: None,
+          },
+        )
+        True
+      }
+
+      AcceptOffer { price_lovelace, buyer } -> {
+        let params =
+          protocol_settings.read(tx, settings_policy, settings_token_name)
+        expect !params.pause_protocol
+        expect !datum.revocable
+        expect
+          authorization.is_authorized(
+            datum.schedule.beneficiary,
+            tx.extra_signatories,
+            tx.withdrawals,
+          )
+        expect
+          authorization.is_authorized(
+            buyer,
+            tx.extra_signatories,
+            tx.withdrawals,
+          )
+        expect price_lovelace >= 5_000_000
+        expect buyer != datum.schedule.beneficiary
+
+        let raw_fee = price_lovelace * params.buyout_fee_bps / 10_000
+        let fee =
+          if params.buyout_fee_bps == 0 {
+            0
+          } else if raw_fee < min_fee_utxo_lovelace {
+            min_fee_utxo_lovelace
+          } else {
+            raw_fee
+          }
+        let seller_net = price_lovelace - fee
+        expect seller_net >= min_fee_utxo_lovelace
+
+        let own_ref_data: Data = own_ref
+        let paid_to =
+          fn(cred: Credential) {
+            list.foldl(
+              tx.outputs,
+              0,
+              fn(o, acc) {
+                if o.address.payment_credential == cred && o.datum == InlineDatum(
+                  own_ref_data,
+                ) {
+                  acc + assets.lovelace_of(o.value)
+                } else {
+                  acc
+                }
+              },
+            )
+          }
+        let collector = VerificationKey(params.fee_collector)
+        let seller_required =
+          if collector == datum.schedule.beneficiary {
+            seller_net + fee
+          } else {
+            seller_net
+          }
+        expect paid_to(datum.schedule.beneficiary) >= seller_required
+        if fee > 0 {
+          expect paid_to(collector) >= fee
+        } else {
+          Void
+        }
+
+        let next_schedule =
+          VestingDatum { ..datum.schedule, beneficiary: buyer }
         expect_single_continuation(
           tx,
           own_ref,

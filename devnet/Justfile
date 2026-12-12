@@ -55,7 +55,7 @@ clean:
 docker-up:
     node scripts/set-env.mjs
     docker rm -f liquivest-yaci 2>/dev/null || true
-    docker run -d --name liquivest-yaci -p 8080:8080 -p 10000:10000 bloxbean/yaci-cli:0.12.0 up --enable-yaci-store
+    docker run -d --name liquivest-yaci -p 8080:8080 -p 10000:10000 --entrypoint bash bloxbean/yaci-cli:0.12.0 /app/yaci-cli.sh up --enable-yaci-store
 
 # Stop Yaci DevKit Docker container and clear ../.env
 docker-down:

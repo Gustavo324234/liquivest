@@ -54,8 +54,22 @@ export const PROPOSE_TTL_MS = 180_000;
  * local clock can while the next block is pending.
  */
 export async function chainTime(fetcher: IFetcher): Promise<number> {
-  const block = await fetcher.get("blocks/latest");
-  return Number(block.time) * 1000;
+  const f = fetcher as unknown as {
+    fetchLatestBlock?: () => Promise<{ time?: number | string }>;
+    get?: (url: string) => Promise<{ time?: number | string }>;
+  };
+
+  const block =
+    typeof f.fetchLatestBlock === "function"
+      ? await f.fetchLatestBlock()
+      : await f.get!("blocks/latest");
+
+  const time = Number(block?.time);
+  if (!Number.isFinite(time)) {
+    throw new Error("Provider did not return a latest block time");
+  }
+  // Koios/Blockfrost return unix seconds; normalize defensively.
+  return time > 10_000_000_000 ? time : time * 1000;
 }
 
 /**
