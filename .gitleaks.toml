@@ -1,4 +1,4 @@
-﻿title = "LiquiVest gitleaks config"
+title = "LiquiVest gitleaks config"
 
 [extend]
 # Use default gitleaks rules.
