@@ -28,6 +28,15 @@
 | Landing & Financial Simulator | [https://liquivest.orioncrea.com](https://liquivest.orioncrea.com) |
 | Hosted `Preprod` dApp (CIP-30) | [https://liquivest.orioncrea.com/dapp/](https://liquivest.orioncrea.com/dapp/) |
 
+### Verified `Preprod` Transactions
+
+| Operation | Transaction Hash (`preprod.cardanoscan.io`) |
+|---|---|
+| `Settings` Init | [`b5a2524a...63fce17`](https://preprod.cardanoscan.io/transaction/b5a2524aabaabc9af41dffc5a525d6fa56a14fea14606f623fe4f441d63fce17) |
+| Batch eUTxO Payroll (3 streams: `ADA` + `tUSDM`) | [`de2cfee2...c8515544`](https://preprod.cardanoscan.io/transaction/de2cfee210f5a67542589d6e53142c24df927f3f675bfc143e6e7f5dc8515544) |
+| `SplitStream` eUTxO (25% / 75% parallel split) | [`280a3856...9b268656`](https://preprod.cardanoscan.io/transaction/280a38568ca271f76aae2876000c6d4b531adce16ae0ae2f8b21fa679b268656) |
+| `ListForBuyout` (Global Factoring Orderbook) | [`a4a49e72...056c80ec`](https://preprod.cardanoscan.io/transaction/a4a49e72d97621e69e3481d7c9509684c5c6c21acbd7ed43119749b4056c80ec) |
+
 ## Quickstart
 
 1. Copy `off-chain/.env.example` to `off-chain/.env.local` (optional: set `DEMETER_API_KEY`, `BLOCKFROST_API_KEY`, or `KOIOS_API_KEY`; if omitted, `KoiosProvider("preprod")` is used automatically).
