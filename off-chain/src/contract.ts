@@ -241,6 +241,7 @@ export const streamRedeemer = {
   topUp: (addedLovelace: bigint): Data => mConStr(8, [addedLovelace]),
   acceptOffer: (priceLovelace: bigint, buyer: Credential): Data =>
     mConStr(9, [priceLovelace, credentialToData(buyer)]),
+  splitStream: (splitBps: number): Data => mConStr(10, [splitBps]),
 };
 
 function keyCredentialFromAddress(address: string): Credential {
@@ -1065,6 +1066,91 @@ export class LiquiVestContract {
         }),
       );
     }
+
+    return this.builder.build(parts, { payer: this.wallet });
+  }
+
+  /**
+   * Splits an active, unlisted stream into two independent parallel eUTxO child streams.
+   * splitBps must be an integer between 1000 (10%) and 9000 (90%).
+   */
+  async splitStream(params: {
+    streamUtxo: UTxO;
+    splitBps: number;
+  }): Promise<BuiltTx> {
+    if (!Number.isInteger(params.splitBps) || params.splitBps < 1000 || params.splitBps > 9000) {
+      throw new Error("splitBps must be an integer between 1000 (10%) and 9000 (90%)");
+    }
+    const { datum } = this.decodeStreamUtxo(params.streamUtxo);
+    if (datum.buyoutAsk !== null) {
+      throw new Error("Cannot split a stream while it is listed for buyout");
+    }
+    if (datum.schedule.beneficiary.kind !== "key") {
+      throw new Error("Beneficiary must be a verification key");
+    }
+    const bps = BigInt(params.splitBps);
+    const vestingA = datum.schedule.vesting.map((a) => ({
+      ...a,
+      total: (a.total * bps) / 10_000n,
+    }));
+    const vestingB = datum.schedule.vesting.map((a, idx) => ({
+      ...a,
+      total: a.total - vestingA[idx].total,
+    }));
+    if (vestingA.some((a) => a.total <= 0n) || vestingB.some((a) => a.total <= 0n)) {
+      throw new Error("Split amounts must be positive for all vested assets");
+    }
+
+    const datumA: StreamDatum = {
+      schedule: { ...datum.schedule, vesting: vestingA },
+      revocable: datum.revocable,
+      buyoutAsk: null,
+      buyoutDeadline: null,
+    };
+    const datumB: StreamDatum = {
+      schedule: { ...datum.schedule, vesting: vestingB },
+      revocable: datum.revocable,
+      buyoutAsk: null,
+      buyoutDeadline: null,
+    };
+
+    const valueA: Array<{ unit: string; quantity: string }> = [];
+    const valueB: Array<{ unit: string; quantity: string }> = [];
+    for (const asset of params.streamUtxo.output.amount) {
+      const inQty = BigInt(asset.quantity);
+      const minA = (inQty * bps) / 10_000n;
+      const minB = inQty - minA;
+      if (asset.unit === "lovelace") {
+        // Add +1n lovelace buffer per child to absorb floor truncation from prior partial claims,
+        // and enforce >= 2 ADA min-UTxO so Cardano ledger accepts both outputs.
+        const outA = minA + 1n > 2_000_000n ? minA + 1n : 2_000_000n;
+        const outB = minB + 1n > 2_000_000n ? minB + 1n : 2_000_000n;
+        valueA.push({ unit: "lovelace", quantity: outA.toString() });
+        valueB.push({ unit: "lovelace", quantity: outB.toString() });
+      } else {
+        valueA.push({ unit: asset.unit, quantity: minA.toString() });
+        valueB.push({ unit: asset.unit, quantity: minB.toString() });
+      }
+    }
+
+    const parts: PartEntry[] = [
+      spend.plutus({
+        utxo: params.streamUtxo,
+        script: { code: this.streamScript, version: "V3" },
+        redeemer: { data: streamRedeemer.splitStream(params.splitBps) },
+      }),
+      guard.pubKey({ keyHash: datum.schedule.beneficiary.hash }),
+      output({
+        address: params.streamUtxo.output.address,
+        value: valueA,
+        datum: { type: "inline", data: streamDatumToData(datumA) },
+      }),
+      output({
+        address: params.streamUtxo.output.address,
+        value: valueB,
+        datum: { type: "inline", data: streamDatumToData(datumB) },
+      }),
+    ];
 
     return this.builder.build(parts, { payer: this.wallet });
   }

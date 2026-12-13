@@ -33,6 +33,7 @@ pub type StreamRedeemer {
   TransferBeneficiary { new_beneficiary: Credential }
   TopUp { added_lovelace: Int }
   AcceptOffer { price_lovelace: Int, buyer: Credential }
+  SplitStream { split_bps: Int }
 }
 
 /// Ensures exactly one input from this script (own_ref) is spent and
@@ -573,6 +574,93 @@ validator stream(
             buyout_deadline: None,
           },
         )
+        True
+      }
+
+      SplitStream { split_bps } -> {
+        expect split_bps >= 1_000 && split_bps <= 9_000
+        expect datum.buyout_ask == None
+        expect
+          authorization.is_authorized(
+            datum.schedule.beneficiary,
+            tx.extra_signatories,
+            tx.withdrawals,
+          )
+        expect datum.schedule.start_time < datum.schedule.end_time
+        expect bundle_well_formed(datum.schedule.vesting)
+
+        expect [only_script_in] =
+          list.filter(
+            tx.inputs,
+            fn(i) {
+              i.output.address.payment_credential == own_input.address.payment_credential
+            },
+          )
+        expect only_script_in.output_reference == own_ref
+
+        expect [out_a, out_b] =
+          list.filter(
+            tx.outputs,
+            fn(o) {
+              o.address.payment_credential == own_input.address.payment_credential
+            },
+          )
+        expect
+          out_a.address == own_input.address && out_b.address == own_input.address
+        expect out_a.reference_script == None && out_b.reference_script == None
+
+        let vesting_a =
+          list.map(
+            datum.schedule.vesting,
+            fn(a) { VestedAsset { ..a, total: a.total * split_bps / 10_000 } },
+          )
+        let vesting_b =
+          list.map(
+            datum.schedule.vesting,
+            fn(a) {
+              let ta = a.total * split_bps / 10_000
+              VestedAsset { ..a, total: a.total - ta }
+            },
+          )
+        expect list.all(vesting_a, fn(a) { a.total > 0 })
+        expect list.all(vesting_b, fn(a) { a.total > 0 })
+
+        let datum_a: Data =
+          StreamDatum {
+            schedule: VestingDatum { ..datum.schedule, vesting: vesting_a },
+            revocable: datum.revocable,
+            buyout_ask: None,
+            buyout_deadline: None,
+          }
+        let datum_b: Data =
+          StreamDatum {
+            schedule: VestingDatum { ..datum.schedule, vesting: vesting_b },
+            revocable: datum.revocable,
+            buyout_ask: None,
+            buyout_deadline: None,
+          }
+        expect out_a.datum == InlineDatum(datum_a)
+        expect out_b.datum == InlineDatum(datum_b)
+
+        let in_flat = assets.flatten(own_input.value)
+        expect list.length(assets.flatten(out_a.value)) == list.length(in_flat)
+        expect list.length(assets.flatten(out_b.value)) == list.length(in_flat)
+        expect assets.lovelace_of(out_a.value) >= min_fee_utxo_lovelace
+        expect assets.lovelace_of(out_b.value) >= min_fee_utxo_lovelace
+        expect
+          list.all(
+            in_flat,
+            fn(item) {
+              let (p, n, in_qty) = item
+              let min_a = in_qty * split_bps / 10_000
+              let min_b = in_qty - min_a
+              assets.quantity_of(out_a.value, p, n) >= min_a && assets.quantity_of(
+                out_b.value,
+                p,
+                n,
+              ) >= min_b
+            },
+          )
         True
       }
     }
@@ -1781,6 +1869,148 @@ test fail_topup_when_upper_bound_reaches_start() fail {
     test_settings_token_name,
     Some(datum),
     TopUp { added_lovelace: 30_000_000 },
+    ref,
+    tx,
+  )
+}
+
+fn split_tx(
+  ref: OutputReference,
+  datum: StreamDatum,
+  in_lovelace: Int,
+  split_bps: Int,
+  out_a_lovelace: Int,
+  out_b_lovelace: Int,
+) -> Transaction {
+  let total = 100_000_000
+  let ta = total * split_bps / 10_000
+  let tb = total - ta
+  let datum_a =
+    StreamDatum {
+      schedule: VestingDatum {
+        ..datum.schedule,
+        vesting: [
+          VestedAsset {
+            policy: ada_policy_id,
+            name: ada_asset_name,
+            total: ta,
+          },
+        ],
+      },
+      revocable: datum.revocable,
+      buyout_ask: None,
+      buyout_deadline: None,
+    }
+  let datum_b =
+    StreamDatum {
+      schedule: VestingDatum {
+        ..datum.schedule,
+        vesting: [
+          VestedAsset {
+            policy: ada_policy_id,
+            name: ada_asset_name,
+            total: tb,
+          },
+        ],
+      },
+      revocable: datum.revocable,
+      buyout_ask: None,
+      buyout_deadline: None,
+    }
+  Transaction {
+    ..placeholder,
+    inputs: [mk_stream_input(ref, in_lovelace, datum)],
+    outputs: [
+      mk_stream_output(
+        stream_addr(treasury_stake_hash),
+        out_a_lovelace,
+        datum_a,
+      ),
+      mk_stream_output(
+        stream_addr(treasury_stake_hash),
+        out_b_lovelace,
+        datum_b,
+      ),
+    ],
+    extra_signatories: [ben_pkh],
+  }
+}
+
+test success_split_stream_25_75_preserves_stake_and_totals() {
+  let ref = mock_output_reference(0)
+  let datum =
+    StreamDatum {
+      schedule: base_schedule(100_000_000),
+      revocable: True,
+      buyout_ask: None,
+      buyout_deadline: None,
+    }
+  let tx = split_tx(ref, datum, 80_000_000, 2_500, 20_000_000, 60_000_000)
+  stream.spend(
+    test_settings_policy,
+    test_settings_token_name,
+    Some(datum),
+    SplitStream { split_bps: 2_500 },
+    ref,
+    tx,
+  )
+}
+
+test fail_split_stream_while_listed_for_buyout() fail {
+  let ref = mock_output_reference(0)
+  let datum =
+    StreamDatum {
+      schedule: base_schedule(100_000_000),
+      revocable: False,
+      buyout_ask: Some(80_000_000),
+      buyout_deadline: None,
+    }
+  let tx = split_tx(ref, datum, 100_000_000, 2_500, 25_000_000, 75_000_000)
+  stream.spend(
+    test_settings_policy,
+    test_settings_token_name,
+    Some(datum),
+    SplitStream { split_bps: 2_500 },
+    ref,
+    tx,
+  )
+}
+
+test fail_split_stream_invalid_bps_bounds() fail {
+  let ref = mock_output_reference(0)
+  let datum =
+    StreamDatum {
+      schedule: base_schedule(100_000_000),
+      revocable: False,
+      buyout_ask: None,
+      buyout_deadline: None,
+    }
+  let tx = split_tx(ref, datum, 100_000_000, 500, 5_000_000, 95_000_000)
+  stream.spend(
+    test_settings_policy,
+    test_settings_token_name,
+    Some(datum),
+    SplitStream { split_bps: 500 },
+    ref,
+    tx,
+  )
+}
+
+test fail_split_stream_underfunded_child() fail {
+  let ref = mock_output_reference(0)
+  let datum =
+    StreamDatum {
+      schedule: base_schedule(100_000_000),
+      revocable: False,
+      buyout_ask: None,
+      buyout_deadline: None,
+    }
+  let tx = split_tx(ref, datum, 100_000_000, 2_500, 25_000_000, 74_999_999)
+  stream.spend(
+    test_settings_policy,
+    test_settings_token_name,
+    Some(datum),
+    SplitStream { split_bps: 2_500 },
     ref,
     tx,
   )
