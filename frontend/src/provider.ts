@@ -17,12 +17,11 @@ export type ProviderInfo = {
 export function createFrontendProvider(): ProviderInfo {
   const env = import.meta.env as Record<string, string | undefined>;
   const network = (env.VITE_CARDANO_NETWORK ||
-    env.CARDANO_NETWORK ||
     "preprod") as "preprod" | "preview" | "mainnet";
   const koiosNetwork = network === "mainnet" ? "api" : network;
 
-  const demeterKey = (env.VITE_DEMETER_API_KEY || env.DEMETER_API_KEY || "").trim();
-  const demeterCustomUrl = (env.VITE_DEMETER_BLOCKFROST_URL || env.DEMETER_BLOCKFROST_URL || "")
+  const demeterKey = (env.VITE_DEMETER_API_KEY || "").trim();
+  const demeterCustomUrl = (env.VITE_DEMETER_BLOCKFROST_URL || "")
     .trim()
     .replace(/\/+$/, "");
   if (demeterKey) {
@@ -42,7 +41,7 @@ export function createFrontendProvider(): ProviderInfo {
         }
       }
     }
-    const marketplaceApiUrl = (env.VITE_MARKETPLACE_API_URL || env.MARKETPLACE_API_URL || "").trim().replace(/\/+$/, "");
+    const marketplaceApiUrl = (env.VITE_MARKETPLACE_API_URL || "").trim().replace(/\/+$/, "");
     return {
       provider: bf,
       label: `Demeter Blockfrost (${network})`,
@@ -51,9 +50,9 @@ export function createFrontendProvider(): ProviderInfo {
     };
   }
 
-  const bfKey = (env.VITE_BLOCKFROST_API_KEY || env.BLOCKFROST_API_KEY || "").trim();
+  const bfKey = (env.VITE_BLOCKFROST_API_KEY || "").trim();
   if (bfKey) {
-    const marketplaceApiUrl = (env.VITE_MARKETPLACE_API_URL || env.MARKETPLACE_API_URL || "").trim().replace(/\/+$/, "");
+    const marketplaceApiUrl = (env.VITE_MARKETPLACE_API_URL || "").trim().replace(/\/+$/, "");
     return {
       provider: new BlockfrostProvider(bfKey),
       label: `Blockfrost (${network})`,
@@ -62,7 +61,7 @@ export function createFrontendProvider(): ProviderInfo {
     };
   }
 
-  const koiosKey = (env.VITE_KOIOS_API_KEY || env.KOIOS_API_KEY || "").trim();
+  const koiosKey = (env.VITE_KOIOS_API_KEY || "").trim();
 
   // Browser dev: avoid Koios CORS by calling same-origin Vite proxy paths.
   if (typeof window !== "undefined" && (import.meta.env.DEV || env.VITE_USE_KOIOS_PROXY === "true")) {
@@ -91,7 +90,7 @@ export function createFrontendProvider(): ProviderInfo {
         }
       }
     }
-    const marketplaceApiUrl = (env.VITE_MARKETPLACE_API_URL || env.MARKETPLACE_API_URL || "").trim().replace(/\/+$/, "");
+    const marketplaceApiUrl = (env.VITE_MARKETPLACE_API_URL || "").trim().replace(/\/+$/, "");
     return {
       provider,
       label: `Koios via Vite proxy (${network})`,

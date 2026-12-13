@@ -28,8 +28,8 @@ export default defineConfig({
       globals: { Buffer: true, global: true, process: true },
     }),
   ],
-  envPrefix: ["VITE_", "DEMETER_", "BLOCKFROST_", "KOIOS_", "CARDANO_"],
-  envDir: "..",
+  envPrefix: ["VITE_"],
+  envDir: ".",
   define: {
     global: "globalThis",
   },

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { BrowserWallet, type BuiltTx, deserializeAddress } from "@meshsdk/core";
 import {
   type DecodedStream,
@@ -41,7 +41,7 @@ function initialTabFromHash(): TabId {
 }
 
 export default function App() {
-  const { lang, setLang } = useI18n();
+  const { lang, setLang, t } = useI18n();
   const tr = (en: string, es: string) => (lang === "es" ? es : en);
 
   const { provider, label: providerLabel, network } = useMemo(
@@ -79,6 +79,14 @@ export default function App() {
   const [statusMsg, setStatusMsg] = useState("");
   const [statusKind, setStatusKind] = useState<"info" | "success" | "error">("info");
   const [lastTxHash, setLastTxHash] = useState("");
+  const [txConfirmState, setTxConfirmState] = useState<"idle" | "confirming" | "confirmed">("idle");
+  const pollRunRef = useRef(0);
+
+  useEffect(() => {
+    return () => {
+      pollRunRef.current += 1;
+    };
+  }, []);
 
   useEffect(() => {
     const id = setInterval(() => setNowMs(Date.now()), 1000);
@@ -220,14 +228,78 @@ export default function App() {
 
   function friendlyError(err: unknown): string {
     const msg = err instanceof Error ? err.message : String(err);
-    if (/lovelace are missing|no UTxOs are given for the payer/i.test(msg)) {
+    if (/user declined|declined to sign|rejected|cancel/i.test(msg)) {
       return tr(
-        "Wallet needs Preprod test ADA (tADA) for fees/collateral.",
-        "La wallet necesita tADA de Preprod para fees y colateral.",
+        "Transaction signing was cancelled in the wallet.",
+        "La firma de la transacción fue cancelada en la wallet.",
+      );
+    }
+    if (/collateral|no pure ada|set collateral/i.test(msg)) {
+      return tr(
+        "Collateral UTxO missing. Enable/set a pure 5 tADA collateral UTxO in your CIP-30 wallet (Eternl/Lace) and retry.",
+        "Falta el UTxO de colateral. Configurá un UTxO puro de 5 tADA como colateral en tu wallet CIP-30 (Eternl/Lace) y volvé a intentar.",
+      );
+    }
+    if (/lovelace are missing|no UTxOs are given for the payer|insufficient.*(funds|ada|lovelace)|not enough.*ada/i.test(msg)) {
+      return t.missingGas;
+    }
+    if (/BadInputsUTxO|InputSetEmptyUTxO|UTxO.*not found|already spent/i.test(msg)) {
+      return tr(
+        "This stream UTxO was just spent or is pending confirmation. Wait a few seconds and click Refresh Chain.",
+        "Este UTxO del stream acaba de gastarse o está pendiente de confirmación. Esperá unos segundos y presioná Actualizar.",
+      );
+    }
+    if (/OutsideValidityIntervalUTxO/i.test(msg)) {
+      return tr(
+        "Transaction validity window expired before inclusion. Please retry.",
+        "La ventana de validez de la transacción venció antes de confirmarse. Volvé a intentar.",
       );
     }
     return msg;
   }
+
+  const pollTxConfirmation = useCallback(
+    async (txHash: string, label: string) => {
+      const runId = ++pollRunRef.current;
+      setTxConfirmState("confirming");
+      const maxAttempts = 30;
+      const intervalMs = 3000;
+      const fetcher = provider as unknown as {
+        fetchTxInfo?: (hash: string) => Promise<unknown>;
+      };
+
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        await new Promise((r) => setTimeout(r, intervalMs));
+        if (pollRunRef.current !== runId) return;
+        try {
+          if (typeof fetcher.fetchTxInfo === "function") {
+            const info = await fetcher.fetchTxInfo(txHash);
+            if (info) {
+              if (pollRunRef.current !== runId) return;
+              setTxConfirmState("confirmed");
+              setStatusKind("success");
+              setStatusMsg(
+                `${label}: ${t.confirmed} (${shortHash(txHash, 8, 6)})`,
+              );
+              await refreshData();
+              return;
+            }
+          }
+        } catch {
+          // Not yet indexed in a block; keep polling.
+        }
+        if (attempt % 4 === 0) {
+          await refreshData();
+        }
+      }
+
+      if (pollRunRef.current === runId) {
+        setTxConfirmState("idle");
+        await refreshData();
+      }
+    },
+    [provider, refreshData, t.confirmed],
+  );
 
   async function executeTx(label: string, buildFn: () => Promise<unknown>) {
     if (!wallet) {
@@ -236,6 +308,7 @@ export default function App() {
       return;
     }
     setBusy(true);
+    setTxConfirmState("idle");
     setStatusKind("info");
     setStatusMsg(`${label}: ${tr("building & signing...", "construyendo y firmando...")}`);
     try {
@@ -256,9 +329,11 @@ export default function App() {
       const signed = await wallet.signTx(unsignedHex, true);
       const txHash = await wallet.submitTx(signed);
       setLastTxHash(txHash);
-      setStatusKind("success");
-      setStatusMsg(`${label} ${tr("submitted!", "¡enviada!")}`);
-      setTimeout(() => refreshData(), 4000);
+      setStatusKind("info");
+      setStatusMsg(
+        `${label}: ${tr("submitted — waiting for on-chain confirmation...", "enviada — esperando confirmación on-chain...")}`,
+      );
+      void pollTxConfirmation(txHash, label);
     } catch (e) {
       setStatusKind("error");
       setStatusMsg(`${label}: ${friendlyError(e)}`);
@@ -419,7 +494,17 @@ export default function App() {
           }`}
           style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}
         >
-          <span>{statusMsg}</span>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+            <span>{statusMsg}</span>
+            {txConfirmState === "confirming" && (
+              <span className="lv-pill lv-pill-amber">
+                {tr("Confirming...", "Confirmando...")}
+              </span>
+            )}
+            {txConfirmState === "confirmed" && (
+              <span className="lv-pill lv-pill-emerald">{t.confirmed}</span>
+            )}
+          </div>
           {lastTxHash && (
             <a
               href={`${cardanoscanBase(network)}/transaction/${lastTxHash}`}
@@ -431,6 +516,12 @@ export default function App() {
               {tr("View on Cardanoscan ↗", "Ver en Cardanoscan ↗")} ({shortHash(lastTxHash, 8, 6)})
             </a>
           )}
+        </div>
+      )}
+
+      {wallet && statusKind === "error" && (
+        <div className="lv-muted" style={{ fontSize: 12, marginTop: -6, marginBottom: 8 }}>
+          {t.gasHint}
         </div>
       )}
 

@@ -1,20 +1,29 @@
 # On-chain component (Aiken + contracts-library, beta)
 # Part of liquivest
-#
-# The Settings validator the gift card reads is not built here: it ships
-# precompiled in @contracts-library/meshjs. Deploy and update it from the
-# off-chain component (from the project root):
-#   just -f off-chain/Justfile settings-init
-#   just -f off-chain/Justfile pause
-#   just -f off-chain/Justfile unpause
 
+set windows-shell := ["powershell.exe", "-NoLogo", "-Command"]
+
+[unix]
 build:
     @aiken build
+    @mkdir -p ../blueprint
     @cp -f plutus.json ../blueprint/plutus.json
+
+[windows]
+build:
+    @aiken build
+    @New-Item -ItemType Directory -Force -Path '../blueprint' | Out-Null
+    @Copy-Item -Force 'plutus.json' '../blueprint/plutus.json'
 
 test:
     @aiken check
 
+[unix]
 clean:
     @rm -rf build/
     @rm -f plutus.json
+
+[windows]
+clean:
+    @if (Test-Path 'build') { Remove-Item -Recurse -Force 'build' }
+    @if (Test-Path 'plutus.json') { Remove-Item -Force 'plutus.json' }

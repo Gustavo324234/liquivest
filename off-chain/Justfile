@@ -1,5 +1,12 @@
+set windows-shell := ["powershell.exe", "-NoLogo", "-Command"]
+
+[unix]
 _install:
     @if [ ! -d node_modules ] || [ package.json -nt node_modules ]; then npm install --no-fund --no-audit --loglevel=error; fi
+
+[windows]
+_install:
+    @if (-not (Test-Path 'node_modules') -or ((Get-Item 'package.json').LastWriteTime -gt (Get-Item 'node_modules').LastWriteTime)) { npm install --no-fund --no-audit --loglevel=error }
 
 build: _install
     @npm run --silent build
@@ -49,5 +56,11 @@ cancel-buyout txhash stake="": _install
 buyout txhash seller collector stake="": _install
     npx tsx src/cli.ts buyout {{txhash}} {{seller}} {{collector}} {{stake}}
 
+[unix]
 clean:
     @rm -rf node_modules dist
+
+[windows]
+clean:
+    @if (Test-Path 'node_modules') { Remove-Item -Recurse -Force 'node_modules' }
+    @if (Test-Path 'dist') { Remove-Item -Recurse -Force 'dist' }

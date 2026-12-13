@@ -308,7 +308,16 @@ validator stream(
           protocol_settings.read(tx, settings_policy, settings_token_name)
         expect !params.pause_protocol
         expect !datum.revocable
+        expect datum.schedule.start_time < datum.schedule.end_time
+        expect datum.schedule.end_time < datum.schedule.recovery_time
+        expect bundle_well_formed(datum.schedule.vesting)
+        expect datum.schedule.vesting != []
         expect ask_lovelace >= 5_000_000
+        expect
+          when deadline is {
+            None -> True
+            Some(d) -> d > 0
+          }
         expect
           authorization.is_authorized(
             datum.schedule.beneficiary,
@@ -340,7 +349,7 @@ validator stream(
           tx,
           own_ref,
           own_input,
-          StreamDatum { ..datum, buyout_ask: None },
+          StreamDatum { ..datum, buyout_ask: None, buyout_deadline: None },
         )
         True
       }
@@ -424,6 +433,10 @@ validator stream(
           protocol_settings.read(tx, settings_policy, settings_token_name)
         expect !params.pause_protocol
         expect !datum.revocable
+        expect datum.schedule.start_time < datum.schedule.end_time
+        expect datum.schedule.end_time < datum.schedule.recovery_time
+        expect bundle_well_formed(datum.schedule.vesting)
+        expect datum.schedule.vesting != []
         expect Some(price) = datum.buyout_ask
         expect price >= 5_000_000
         // Offer expiry: the whole validity window must end by the deadline.
@@ -503,6 +516,10 @@ validator stream(
           protocol_settings.read(tx, settings_policy, settings_token_name)
         expect !params.pause_protocol
         expect !datum.revocable
+        expect datum.schedule.start_time < datum.schedule.end_time
+        expect datum.schedule.end_time < datum.schedule.recovery_time
+        expect bundle_well_formed(datum.schedule.vesting)
+        expect datum.schedule.vesting != []
         expect
           authorization.is_authorized(
             datum.schedule.beneficiary,
@@ -2011,6 +2028,266 @@ test fail_split_stream_underfunded_child() fail {
     test_settings_token_name,
     Some(datum),
     SplitStream { split_bps: 2_500 },
+    ref,
+    tx,
+  )
+}
+
+fn accept_offer_tx(
+  ref: OutputReference,
+  datum: StreamDatum,
+  next_datum: StreamDatum,
+  seller_net: Int,
+  fee: Int,
+  signatories: List<ByteArray>,
+  paused: Bool,
+) -> Transaction {
+  Transaction {
+    ..placeholder,
+    inputs: [mk_stream_input(ref, 1_200_000_000, datum)],
+    outputs: [
+      mk_payout(ben_pkh, seller_net, ref),
+      mk_payout(test_fee_collector, fee, ref),
+      mk_stream_output(stream_addr(treasury_stake_hash), 1_200_000_000, next_datum),
+    ],
+    extra_signatories: signatories,
+  }
+    |> with_settings(paused)
+}
+
+test success_accept_offer_unlisted_stream() {
+  let ref = mock_output_reference(0)
+  let price = 1_000_000_000
+  let fee = 3_000_000
+  let seller_net = 997_000_000
+  let datum =
+    StreamDatum {
+      schedule: base_schedule(1_200_000_000),
+      revocable: False,
+      buyout_ask: None,
+      buyout_deadline: None,
+    }
+  let next_datum =
+    StreamDatum {
+      schedule: VestingDatum { ..datum.schedule, beneficiary: VerificationKey(buyer_pkh) },
+      revocable: False,
+      buyout_ask: None,
+      buyout_deadline: None,
+    }
+  let tx =
+    accept_offer_tx(
+      ref,
+      datum,
+      next_datum,
+      seller_net,
+      fee,
+      [ben_pkh, buyer_pkh],
+      False,
+    )
+  stream.spend(
+    test_settings_policy,
+    test_settings_token_name,
+    Some(datum),
+    AcceptOffer { price_lovelace: price, buyer: VerificationKey(buyer_pkh) },
+    ref,
+    tx,
+  )
+}
+
+test fail_accept_offer_without_buyer_signature() fail {
+  let ref = mock_output_reference(0)
+  let price = 1_000_000_000
+  let datum =
+    StreamDatum {
+      schedule: base_schedule(1_200_000_000),
+      revocable: False,
+      buyout_ask: None,
+      buyout_deadline: None,
+    }
+  let next_datum =
+    StreamDatum {
+      schedule: VestingDatum { ..datum.schedule, beneficiary: VerificationKey(buyer_pkh) },
+      revocable: False,
+      buyout_ask: None,
+      buyout_deadline: None,
+    }
+  let tx =
+    accept_offer_tx(ref, datum, next_datum, 997_000_000, 3_000_000, [ben_pkh], False)
+  stream.spend(
+    test_settings_policy,
+    test_settings_token_name,
+    Some(datum),
+    AcceptOffer { price_lovelace: price, buyer: VerificationKey(buyer_pkh) },
+    ref,
+    tx,
+  )
+}
+
+test fail_accept_offer_without_beneficiary_signature() fail {
+  let ref = mock_output_reference(0)
+  let price = 1_000_000_000
+  let datum =
+    StreamDatum {
+      schedule: base_schedule(1_200_000_000),
+      revocable: False,
+      buyout_ask: None,
+      buyout_deadline: None,
+    }
+  let next_datum =
+    StreamDatum {
+      schedule: VestingDatum { ..datum.schedule, beneficiary: VerificationKey(buyer_pkh) },
+      revocable: False,
+      buyout_ask: None,
+      buyout_deadline: None,
+    }
+  let tx =
+    accept_offer_tx(ref, datum, next_datum, 997_000_000, 3_000_000, [buyer_pkh], False)
+  stream.spend(
+    test_settings_policy,
+    test_settings_token_name,
+    Some(datum),
+    AcceptOffer { price_lovelace: price, buyer: VerificationKey(buyer_pkh) },
+    ref,
+    tx,
+  )
+}
+
+test fail_accept_offer_when_paused() fail {
+  let ref = mock_output_reference(0)
+  let price = 1_000_000_000
+  let datum =
+    StreamDatum {
+      schedule: base_schedule(1_200_000_000),
+      revocable: False,
+      buyout_ask: None,
+      buyout_deadline: None,
+    }
+  let next_datum =
+    StreamDatum {
+      schedule: VestingDatum { ..datum.schedule, beneficiary: VerificationKey(buyer_pkh) },
+      revocable: False,
+      buyout_ask: None,
+      buyout_deadline: None,
+    }
+  let tx =
+    accept_offer_tx(
+      ref,
+      datum,
+      next_datum,
+      997_000_000,
+      3_000_000,
+      [ben_pkh, buyer_pkh],
+      True,
+    )
+  stream.spend(
+    test_settings_policy,
+    test_settings_token_name,
+    Some(datum),
+    AcceptOffer { price_lovelace: price, buyer: VerificationKey(buyer_pkh) },
+    ref,
+    tx,
+  )
+}
+
+test fail_accept_offer_on_revocable_stream() fail {
+  let ref = mock_output_reference(0)
+  let price = 1_000_000_000
+  let datum =
+    StreamDatum {
+      schedule: base_schedule(1_200_000_000),
+      revocable: True,
+      buyout_ask: None,
+      buyout_deadline: None,
+    }
+  let next_datum =
+    StreamDatum {
+      schedule: VestingDatum { ..datum.schedule, beneficiary: VerificationKey(buyer_pkh) },
+      revocable: True,
+      buyout_ask: None,
+      buyout_deadline: None,
+    }
+  let tx =
+    accept_offer_tx(
+      ref,
+      datum,
+      next_datum,
+      997_000_000,
+      3_000_000,
+      [ben_pkh, buyer_pkh],
+      False,
+    )
+  stream.spend(
+    test_settings_policy,
+    test_settings_token_name,
+    Some(datum),
+    AcceptOffer { price_lovelace: price, buyer: VerificationKey(buyer_pkh) },
+    ref,
+    tx,
+  )
+}
+
+test fail_buyout_on_invalid_chronology_stream() fail {
+  let ref = mock_output_reference(0)
+  let base = base_schedule(1_200_000_000)
+  let bad_schedule = VestingDatum { ..base, start_time: base.end_time }
+  let datum =
+    StreamDatum {
+      schedule: bad_schedule,
+      revocable: False,
+      buyout_ask: Some(1_000_000_000),
+      buyout_deadline: None,
+    }
+  let next_datum =
+    StreamDatum {
+      schedule: VestingDatum { ..bad_schedule, beneficiary: VerificationKey(buyer_pkh) },
+      revocable: False,
+      buyout_ask: None,
+      buyout_deadline: None,
+    }
+  let tx =
+    accept_offer_tx(ref, datum, next_datum, 997_000_000, 3_000_000, [], False)
+  stream.spend(
+    test_settings_policy,
+    test_settings_token_name,
+    Some(datum),
+    BuyoutStream { new_beneficiary: VerificationKey(buyer_pkh) },
+    ref,
+    tx,
+  )
+}
+
+test fail_list_buyout_on_invalid_chronology_stream() fail {
+  let ref = mock_output_reference(0)
+  let base = base_schedule(1_200_000_000)
+  let bad_schedule = VestingDatum { ..base, start_time: base.end_time }
+  let datum =
+    StreamDatum {
+      schedule: bad_schedule,
+      revocable: False,
+      buyout_ask: None,
+      buyout_deadline: None,
+    }
+  let next_datum =
+    StreamDatum {
+      ..datum,
+      buyout_ask: Some(1_000_000_000),
+      buyout_deadline: None,
+    }
+  let tx =
+    Transaction {
+      ..placeholder,
+      inputs: [mk_stream_input(ref, 1_200_000_000, datum)],
+      outputs: [
+        mk_stream_output(stream_addr(treasury_stake_hash), 1_200_000_000, next_datum),
+      ],
+      extra_signatories: [ben_pkh],
+    }
+      |> with_settings(False)
+  stream.spend(
+    test_settings_policy,
+    test_settings_token_name,
+    Some(datum),
+    ListForBuyout { ask_lovelace: 1_000_000_000, deadline: None },
     ref,
     tx,
   )
