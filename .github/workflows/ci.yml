@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  on-chain:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: on-chain
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aiken-lang/setup-aiken@v1
+      - run: aiken check
+
+  off-chain-and-frontend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: aiken-lang/setup-aiken@v1
+      - name: Build Aiken blueprint
+        run: |
+          cd on-chain
+          aiken build
+          cp plutus.json ../blueprint/plutus.json
+      - name: Install & test off-chain
+        working-directory: off-chain
+        run: |
+          npm ci
+          npm run build
+          npm test
+      - name: Install & build frontend
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build

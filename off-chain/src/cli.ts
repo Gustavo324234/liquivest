@@ -1,3 +1,4 @@
+import { deserializeAddress } from "@meshsdk/core";
 import { bundledBlueprint } from "./blueprint.generated.js";
 import { findValidator, lovelaceOfUtxo } from "./contract.js";
 import {
@@ -100,6 +101,69 @@ async function findStreamUtxoByTxHash(
   return found;
 }
 
+function parseFlags(args: string[]): Record<string, string | boolean> {
+  const out: Record<string, string | boolean> = {};
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (!a.startsWith("--")) continue;
+    const key = a.slice(2);
+    const next = args[i + 1];
+    if (next === undefined || next.startsWith("--")) {
+      out[key] = true;
+    } else {
+      out[key] = next;
+      i++;
+    }
+  }
+  return out;
+}
+
+function parseBool(value: string | boolean | undefined, name: string): boolean | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value === "boolean") return value;
+  const v = value.toLowerCase();
+  if (["1", "true", "yes", "y", "on"].includes(v)) return true;
+  if (["0", "false", "no", "n", "off"].includes(v)) return false;
+  throw new Error(`${name} must be a boolean (true/false)`);
+}
+
+function parseFeeCollector(value: string | undefined): string | undefined {
+  if (value === undefined) return undefined;
+  const v = value.trim();
+  if (/^[0-9a-fA-F]{56}$/.test(v)) return v.toLowerCase();
+  try {
+    const { pubKeyHash } = deserializeAddress(v);
+    if (!pubKeyHash || !/^[0-9a-fA-F]{56}$/.test(pubKeyHash)) {
+      throw new Error("missing pubKeyHash");
+    }
+    return pubKeyHash.toLowerCase();
+  } catch {
+    throw new Error("fee-collector must be a 28-byte key hash (56 hex chars) or a bech32 address with a payment key");
+  }
+}
+
+function formatSettingsState(state: Awaited<ReturnType<Awaited<ReturnType<typeof createLiquiVestContractFromEnv>>["settings"]["read"]>>) {
+  const lines = [
+    `paused: ${state.current.paused}`,
+    `buyout_fee_bps: ${state.current.buyoutFeeBps}`,
+    `fee_collector: ${state.current.feeCollector}`,
+    `max_validity_ms: ${state.current.maxValidityMs}`,
+  ];
+  if (state.pending) {
+    const now = Date.now();
+    lines.push(`pending.paused: ${state.pending.paused}`);
+    lines.push(`pending.buyout_fee_bps: ${state.pending.params.buyoutFeeBps}`);
+    lines.push(`pending.fee_collector: ${state.pending.params.feeCollector}`);
+    lines.push(`pending.max_validity_ms: ${state.pending.params.maxValidityMs}`);
+    lines.push(`pending.apply_after_ms: ${state.pending.applyAfter}`);
+    lines.push(`pending.apply_after: ${new Date(state.pending.applyAfter).toISOString()}`);
+    lines.push(`pending.applicable_now: ${now >= state.pending.applyAfter}`);
+  } else {
+    lines.push("pending: none");
+  }
+  return lines.join("\n");
+}
+
 async function main(): Promise<void> {
   const [cmd = "status", ...args] = process.argv.slice(2);
 
@@ -136,6 +200,85 @@ async function main(): Promise<void> {
   const { contract, settings, wallet, provider } =
     await createLiquiVestContractFromEnv({ env, deployment });
 
+  if (cmd === "settings-show") {
+    const state = await settings.read();
+    console.log(formatSettingsState(state));
+    return;
+  }
+
+  if (cmd === "settings-propose") {
+    const flags = parseFlags(args);
+    const state = await settings.read();
+    const next = { ...state.current };
+
+    const paused = parseBool(flags.paused, "--paused");
+    if (paused !== undefined) next.paused = paused;
+
+    if (flags["buyout-fee-bps"] !== undefined) {
+      const bps = Number(flags["buyout-fee-bps"]);
+      if (!Number.isInteger(bps) || bps < 0 || bps > 500) {
+        throw new Error("--buyout-fee-bps must be an integer between 0 and 500");
+      }
+      next.buyoutFeeBps = bps;
+    }
+
+    const feeCollector = parseFeeCollector(flags["fee-collector"] as string | undefined);
+    if (feeCollector) next.feeCollector = feeCollector;
+
+    if (flags["max-validity-ms"] !== undefined) {
+      const ms = Number(flags["max-validity-ms"]);
+      if (!Number.isInteger(ms) || ms <= 0) {
+        throw new Error("--max-validity-ms must be a positive integer");
+      }
+      next.maxValidityMs = ms;
+    }
+
+    const unchanged =
+      next.paused === state.current.paused &&
+      next.buyoutFeeBps === state.current.buyoutFeeBps &&
+      next.feeCollector === state.current.feeCollector &&
+      next.maxValidityMs === state.current.maxValidityMs;
+    if (unchanged) {
+      throw new Error("No settings changes provided. Use --paused, --buyout-fee-bps, --fee-collector, --max-validity-ms");
+    }
+
+    const { built, applyAfter } = await settings.proposeParams(next);
+    const pTx = await (await built.sign()).submit();
+    console.log(`Proposed settings: ${pTx.txHash}`);
+    console.log(`applyAfter: ${applyAfter} (${new Date(applyAfter).toISOString()})`);
+    console.log("Proposed params:");
+    console.log(formatSettingsState({ current: next, paused: next.paused, pending: null }));
+    await waitForTx(provider, pTx.txHash);
+
+    if (flags.wait === true || flags["wait-apply"] === true) {
+      await waitUntil(provider, applyAfter);
+      const aBuilt = await settings.apply();
+      const aTx = await (await aBuilt.sign()).submit();
+      console.log(`Applied settings: ${aTx.txHash}`);
+      await waitForTx(provider, aTx.txHash);
+    } else {
+      console.log("Run 'settings-apply' after applyAfter to make it current.");
+    }
+    return;
+  }
+
+  if (cmd === "settings-apply") {
+    const flags = parseFlags(args);
+    const state = await settings.read();
+    if (!state.pending) throw new Error("No pending settings proposal to apply");
+    if (Date.now() < state.pending.applyAfter && flags.wait !== true) {
+      throw new Error(`Pending proposal not applicable yet. applyAfter=${state.pending.applyAfter} (${new Date(state.pending.applyAfter).toISOString()}). Use --wait to wait.`);
+    }
+    if (Date.now() < state.pending.applyAfter) {
+      await waitUntil(provider, state.pending.applyAfter);
+    }
+    const aBuilt = await settings.apply();
+    const aTx = await (await aBuilt.sign()).submit();
+    console.log(`Applied settings: ${aTx.txHash}`);
+    await waitForTx(provider, aTx.txHash);
+    return;
+  }
+
   if (cmd === "pause" || cmd === "unpause") {
     const paused = cmd === "pause";
     const { built, applyAfter } = await settings.proposePaused(paused);
@@ -166,13 +309,26 @@ async function main(): Promise<void> {
     if (!beneficiaryAddress || !lovelaceStr) {
       throw new Error("Usage: create-stream <beneficiaryAddress> <lovelace> [durationMin] [revocable]");
     }
+    const amountLovelace = BigInt(lovelaceStr);
+    if (amountLovelace <= 0n) throw new Error("lovelace must be > 0");
+    const durationMin = Number(durationMinStr);
+    if (!Number.isFinite(durationMin) || durationMin <= 0) {
+      throw new Error("durationMin must be a positive number");
+    }
     const now = Date.now();
-    const durationMs = Number(durationMinStr) * 60_000;
+    const durationMs = Math.round(durationMin * 60_000);
+    const startTimeMs = now;
+    const endTimeMs = now + durationMs;
+    const recoveryTimeMs = endTimeMs + 365 * 24 * 60 * 60 * 1000;
+    if (!(startTimeMs < endTimeMs && endTimeMs < recoveryTimeMs)) {
+      throw new Error("Invalid schedule: require startTime < endTime < recoveryTime");
+    }
     const built = await contract.createStream({
       beneficiaryAddress,
-      amountLovelace: BigInt(lovelaceStr),
-      startTimeMs: now,
-      endTimeMs: now + durationMs,
+      amountLovelace,
+      startTimeMs,
+      endTimeMs,
+      recoveryTimeMs,
       revocable: revocableStr !== "false",
     });
     const out = await (await built.sign()).submit();
@@ -187,6 +343,19 @@ async function main(): Promise<void> {
     const built = await contract.claimStream({ streamUtxo: s.utxo });
     const outTx = await (await built.sign()).submit();
     console.log(`Claimed: ${outTx.txHash}`);
+    await waitForTx(provider, outTx.txHash);
+    return;
+  }
+
+  if (cmd === "cancel") {
+    const [txHash, beneficiaryAddress, stakeHash] = args;
+    const s = await findStreamUtxoByTxHash(contract, txHash, stakeHash);
+    const built = await contract.cancelStream({
+      streamUtxo: s.utxo,
+      beneficiaryAddress,
+    });
+    const outTx = await (await built.sign()).submit();
+    console.log(`Cancelled: ${outTx.txHash}`);
     await waitForTx(provider, outTx.txHash);
     return;
   }
@@ -267,13 +436,47 @@ async function main(): Promise<void> {
   if (cmd === "buyout") {
     const [txHash, sellerAddress, feeCollectorAddress, stakeHash] = args;
     const s = await findStreamUtxoByTxHash(contract, txHash, stakeHash);
+    const seller = contract.resolveSellerAddress(s.datum, sellerAddress);
+    const feeCollector = await contract.resolveFeeCollectorAddress(feeCollectorAddress);
+    console.log(`Using seller: ${seller}`);
+    console.log(`Using fee collector: ${feeCollector.address}`);
     const built = await contract.buyoutStream({
       streamUtxo: s.utxo,
-      sellerAddress,
-      feeCollectorAddress,
+      sellerAddress: seller,
+      feeCollectorAddress: feeCollector.address,
     });
     const outTx = await (await built.sign()).submit();
     console.log(`Bought out stream: ${outTx.txHash}`);
+    await waitForTx(provider, outTx.txHash);
+    return;
+  }
+
+  if (cmd === "accept-offer") {
+    const [
+      txHash,
+      priceLovelace,
+      buyerKeyHash,
+      sellerAddress,
+      feeCollectorAddress,
+      stakeHash,
+    ] = args;
+    if (!priceLovelace || !buyerKeyHash) {
+      throw new Error("Usage: accept-offer <txHash> <priceLovelace> <buyerKeyHash> [sellerAddress] [feeCollectorAddress] [stakeHash]");
+    }
+    const s = await findStreamUtxoByTxHash(contract, txHash, stakeHash);
+    const seller = contract.resolveSellerAddress(s.datum, sellerAddress);
+    const feeCollector = await contract.resolveFeeCollectorAddress(feeCollectorAddress);
+    console.log(`Using seller: ${seller}`);
+    console.log(`Using fee collector: ${feeCollector.address}`);
+    const built = await contract.acceptOffer({
+      streamUtxo: s.utxo,
+      priceLovelace: BigInt(priceLovelace),
+      sellerAddress: seller,
+      feeCollectorAddress: feeCollector.address,
+      buyerKeyHash,
+    });
+    const outTx = await (await built.sign()).submit();
+    console.log(`Accepted offer: ${outTx.txHash}`);
     await waitForTx(provider, outTx.txHash);
     return;
   }

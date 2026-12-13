@@ -29,7 +29,7 @@ Wrapped in `ProtocolSettings { params: LiquiVestParams }`:
 ## Redeemers (`stream.spend`)
 
 1. **`Claim`**: Beneficiary claims vested assets using `tx.validity_range.lower_bound`. Requires `buyout_ask == None`, unless `now >= end_time` (a fully vested listed stream can be claimed without `CancelBuyout`). If `now < end_time`, requires a continuing output preserving `own_input.address` (including `StakeCredential`), `own_input.datum`, and at least `total - vested_quantity(...)` of each vested asset. **Never blocked by `pause_protocol`.**
-2. **`Cancel`**: Locker reclaims funds after `recovery_time` (`interval.is_entirely_after(tx.validity_range, recovery_time)`). **Never blocked by `pause_protocol`.**
+2. **`Cancel`**: Locker reclaims after `recovery_time` using a finite validity range (`lb <= ub`, entirely after `recovery_time`). Implements *Post-Recovery Push Settlement*: tras `recovery_time`, liquida lo devengado al `beneficiary` (con output etiquetado con `InlineDatum(own_ref)`) y devuelve al `locker` cualquier excedente sobre `total`. **Never blocked by `pause_protocol`.**
 3. **`Revoke`**: Locker performs a fair clawback on a `revocable` stream. Reads `Settings` only for `max_validity_ms`, requires finite `[lb, ub]` with `ub - lb <= max_validity_ms`, computes `owed` at `ub`, and if `owed > 0` requires a payment output to `beneficiary` with `InlineDatum(own_ref)`. **Never blocked by `pause_protocol`.**
 4. **`ConfirmStream`**: Locker transitions `revocable: True -> False` (and `buyout_ask: None`) on a single continuing output with identical address, `StakeCredential`, and value.
 5. **`ListForBuyout { ask_lovelace, deadline }`**: Beneficiary sets `buyout_ask = Some(ask_lovelace)` and `buyout_deadline = deadline` with `ask_lovelace >= 5_000_000` on an irrevocable stream. **Blocked if `pause_protocol == True`.**
@@ -38,7 +38,9 @@ Wrapped in `ProtocolSettings { params: LiquiVestParams }`:
 
 8. **`TransferBeneficiary { new_beneficiary }`**: Beneficiary hands the stream to another credential for free (no sale, no fee). Requires `buyout_ask == None`, `new_beneficiary != beneficiary`, the beneficiary's authorization, and a single continuing output identical except for the new `beneficiary`. **Never blocked by `pause_protocol`.**
 
-9. **`TopUp { added_lovelace }`**: Locker adds ADA to the ADA vesting asset (`total += added_lovelace`). Requires `added_lovelace > 0`, `buyout_ask == None`, the locker's authorization, and `revocable == True` or `now < start_time` (so vested amounts never jump retroactively). Single continuing output with the updated datum and lovelace `>= input + added_lovelace`. **Never blocked by `pause_protocol`.**
+9. **`TopUp { added_lovelace }`**: Locker adds ADA to the ADA vesting asset (`total += added_lovelace`) before streaming starts. Requires `added_lovelace > 0`, `buyout_ask == None`, the locker's authorization, and a finite `upper_bound < start_time` so already-vested amounts never change retroactively. Single continuing output with the updated datum and lovelace `>= input + added_lovelace`. **Never blocked by `pause_protocol`.**
+
+10. **`AcceptOffer { price_lovelace, buyer }`**: Beneficiary accepts an on-chain buyout offer on an irrevocable stream. **Blocked if `pause_protocol == True`.** Requires beneficiary authorization, `price_lovelace >= 5_000_000`, `fee` / `seller_net` payouts tagged with `InlineDatum(own_ref)`, and a continuing output to `buyer` preserving address, `StakeCredential`, value, `revocable = False`, and `buyout_ask = None`.
 
 ## Non-Custodial Pause Rule
 
@@ -46,7 +48,7 @@ Wrapped in `ProtocolSettings { params: LiquiVestParams }`:
 
 ## Security Invariants
 
-1. **Anti-Double-Satisfaction**: `BuyoutStream` and `Revoke` payout outputs must carry `InlineDatum(own_ref)`, and state transitions enforce a single script input and single script output.
+1. **Anti-Double-Satisfaction**: `BuyoutStream`, `Revoke`, and `Cancel` payout outputs must carry `InlineDatum(own_ref)`, and state transitions enforce a single script input and single script output.
 2. **StakeCredential & Value Preservation**: Continuing outputs must match `own_input.address` (both payment and stake credentials) and preserve all input assets without token spam.
 3. **No Stale Buyout**: before `end_time`, `Claim` requires `buyout_ask == None`, preventing a beneficiary from draining a stream while listed for sale.
 4. **Asymmetric Time Bounds**: `Claim` uses `lower_bound` (cannot claim future vesting); `Revoke` uses finite `upper_bound` with `ub - lb <= max_validity_ms` (cannot underpay accrued vesting).

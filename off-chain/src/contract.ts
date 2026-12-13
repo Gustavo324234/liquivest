@@ -18,8 +18,10 @@ import {
   type NetworkInput,
   output,
   type PartEntry,
+  pubKeyAddress,
   referenceInput,
   resolveScriptHash,
+  serializeAddressObj,
   serializePlutusScript,
   spend,
   TxBuilder,
@@ -74,6 +76,42 @@ export type StreamDatum = {
   /** POSIX ms; BuyoutStream must complete before it. */
   buyoutDeadline: number | null;
 };
+
+export type VestedAssetInput = {
+  policyId: string;
+  assetName: string;
+  quantity: bigint;
+};
+
+function isAdaAsset(policyId: string, assetName: string): boolean {
+  return (policyId === "" || policyId === "lovelace") && (assetName === "" || assetName === "lovelace");
+}
+
+function unitOf(policyId: string, assetName: string): string {
+  return isAdaAsset(policyId, assetName) ? "lovelace" : `${policyId}${assetName}`;
+}
+
+function amountOf(utxo: UTxO, policyId: string, assetName: string): bigint {
+  const unit = unitOf(policyId, assetName);
+  const found = utxo.output.amount.find((a) => a.unit === unit);
+  return found ? BigInt(found.quantity) : 0n;
+}
+
+function upsertAmount(
+  amount: { unit: string; quantity: string }[],
+  unit: string,
+  quantity: bigint,
+): { unit: string; quantity: string }[] {
+  const idx = amount.findIndex((a) => a.unit === unit);
+  if (quantity <= 0n) {
+    if (idx >= 0) return amount.filter((_, i) => i !== idx);
+    return amount;
+  }
+  if (idx >= 0) {
+    return amount.map((a, i) => (i === idx ? { ...a, quantity: quantity.toString() } : a));
+  }
+  return [...amount, { unit, quantity: quantity.toString() }];
+}
 
 export type DecodedStream = {
   utxo: UTxO;
@@ -266,6 +304,40 @@ export class LiquiVestContract {
     };
   }
 
+  private addressForCredential(cred: Credential): string {
+    if (cred.kind !== "key") {
+      throw new Error("Only key credentials can be derived to an address automatically; provide the address explicitly");
+    }
+    return serializeAddressObj(pubKeyAddress(cred.hash), this.networkId);
+  }
+
+  private addressMatchesCredential(address: string, expected: Credential, label: string): void {
+    let actual: Credential;
+    try {
+      actual = keyCredentialFromAddress(address);
+    } catch {
+      throw new Error(`${label} is invalid or missing a payment credential`);
+    }
+    if (actual.kind !== expected.kind || actual.hash !== expected.hash) {
+      throw new Error(`${label} does not match the expected ${expected.kind} credential`);
+    }
+  }
+
+  async resolveFeeCollectorAddress(provided?: string): Promise<{ address: string; hash: string }> {
+    const settingsRef = await this.fetchSettingsRef();
+    const expected: Credential = { kind: "key", hash: settingsRef.params.feeCollector };
+    const address = provided?.trim() || this.addressForCredential(expected);
+    this.addressMatchesCredential(address, expected, "feeCollectorAddress");
+    return { address, hash: expected.hash };
+  }
+
+  resolveSellerAddress(datum: StreamDatum, provided?: string): string {
+    const expected = datum.schedule.beneficiary;
+    const address = provided?.trim() || this.addressForCredential(expected);
+    this.addressMatchesCredential(address, expected, "sellerAddress");
+    return address;
+  }
+
   async fetchStreams(stakeCredentialHash?: string): Promise<DecodedStream[]> {
     const addr = this.getStreamAddress(stakeCredentialHash);
     const utxos = await this.provider.fetchAddressUTxOs(addr);
@@ -295,17 +367,67 @@ export class LiquiVestContract {
 
   async createStream(params: {
     beneficiaryAddress: string;
-    amountLovelace: bigint;
+    /** ADA amount (legacy/simple). Ignored when `assets` is provided. */
+    amountLovelace?: bigint;
+    /** Multi-asset vesting schedule. If omitted, uses `amountLovelace` as ADA. */
+    assets?: VestedAssetInput[];
     startTimeMs: number;
     endTimeMs: number;
     recoveryTimeMs?: number;
     revocable: boolean;
     preserveCallerStake?: boolean;
   }): Promise<BuiltTx> {
+    if (!Number.isFinite(params.startTimeMs) || !Number.isFinite(params.endTimeMs)) {
+      throw new Error("startTimeMs and endTimeMs must be finite numbers");
+    }
+    if (!Number.isInteger(params.startTimeMs) || !Number.isInteger(params.endTimeMs)) {
+      throw new Error("startTimeMs and endTimeMs must be integer milliseconds");
+    }
+    if (params.startTimeMs >= params.endTimeMs) {
+      throw new Error("startTimeMs must be before endTimeMs");
+    }
+    const recoveryTimeMs = params.recoveryTimeMs ?? params.endTimeMs + 365 * 24 * 60 * 60 * 1000;
+    if (!Number.isFinite(recoveryTimeMs) || !Number.isInteger(recoveryTimeMs)) {
+      throw new Error("recoveryTimeMs must be an integer millisecond timestamp");
+    }
+    if (recoveryTimeMs <= params.endTimeMs) {
+      throw new Error("recoveryTimeMs must be after endTimeMs");
+    }
+
+    const rawAssets: VestedAssetInput[] = params.assets?.length
+      ? params.assets
+      : [{ policyId: "", assetName: "", quantity: params.amountLovelace ?? 0n }];
+    if (rawAssets.length === 0) throw new Error("At least one vesting asset is required");
+    const normalized = rawAssets.map((a) => ({
+      policyId: a.policyId === "lovelace" ? "" : a.policyId,
+      assetName: a.assetName === "lovelace" ? "" : a.assetName,
+      quantity: a.quantity,
+    }));
+    const seen = new Set<string>();
+    for (const a of normalized) {
+      if (a.quantity <= 0n) throw new Error("Each vesting asset quantity must be > 0");
+      const key = `${a.policyId}.${a.assetName}`;
+      if (seen.has(key)) throw new Error(`Duplicate vesting asset: ${key || "lovelace"}`);
+      seen.add(key);
+    }
+    const ada = normalized.find((a) => isAdaAsset(a.policyId, a.assetName));
+    if (!ada || ada.quantity < MIN_FEE_UTXO_LOVELACE) {
+      throw new Error(`ADA vesting amount must be at least ${MIN_FEE_UTXO_LOVELACE.toString()} lovelace (min UTxO)`);
+    }
+
+    let beneficiary: Credential;
+    try {
+      beneficiary = keyCredentialFromAddress(params.beneficiaryAddress);
+    } catch {
+      throw new Error("beneficiaryAddress is invalid or missing a payment credential");
+    }
+    if (beneficiary.kind !== "key") {
+      throw new Error("beneficiaryAddress must resolve to a verification-key credential");
+    }
+
     const { changeAddress } = await this.builder.readPayer(this.wallet);
     const callerInfo = deserializeAddress(changeAddress);
     const locker = keyCredentialFromAddress(changeAddress);
-    const beneficiary = keyCredentialFromAddress(params.beneficiaryAddress);
 
     const preserveStake = params.preserveCallerStake ?? true;
     const stakeHash = preserveStake
@@ -317,21 +439,25 @@ export class LiquiVestContract {
       schedule: {
         beneficiary,
         locker,
-        vesting: [{ policyId: "", assetName: "", total: params.amountLovelace }],
+        vesting: normalized.map((a) => ({ policyId: a.policyId, assetName: a.assetName, total: a.quantity })),
         startTime: params.startTimeMs,
         endTime: params.endTimeMs,
-        recoveryTime:
-          params.recoveryTimeMs ?? params.endTimeMs + 365 * 24 * 60 * 60 * 1000,
+        recoveryTime: recoveryTimeMs,
       },
       revocable: params.revocable,
       buyoutAsk: null,
       buyoutDeadline: null,
     };
 
+    const value = normalized.map((a) => ({
+      unit: unitOf(a.policyId, a.assetName),
+      quantity: a.quantity.toString(),
+    }));
+
     const parts: PartEntry[] = [
       output({
         address: streamAddr,
-        value: [{ unit: "lovelace", quantity: params.amountLovelace.toString() }],
+        value,
         datum: { type: "inline", data: streamDatumToData(datum) },
       }),
     ];
@@ -340,14 +466,17 @@ export class LiquiVestContract {
 
   async claimStream(params: {
     streamUtxo: UTxO;
+    /** Defaults to chain time. */
     validFromMs?: number;
   }): Promise<BuiltTx> {
-    const { datum, lovelace } = this.decodeStreamUtxo(params.streamUtxo);
+    const { datum } = this.decodeStreamUtxo(params.streamUtxo);
     if (datum.schedule.beneficiary.kind !== "key") {
       throw new Error("Beneficiary must be a verification key for direct claim");
     }
+
     const rawNow = params.validFromMs ?? (await chainTime(this.provider));
     const alignedStart = slotStart(this.builder, rawNow);
+    const validUntil = alignedStart + 180_000;
 
     const parts: PartEntry[] = [
       spend.plutus({
@@ -356,26 +485,46 @@ export class LiquiVestContract {
         redeemer: { data: streamRedeemer.claim() },
       }),
       guard.pubKey({ keyHash: datum.schedule.beneficiary.hash }),
-      validity({ from: alignedStart, until: alignedStart + 180_000 }),
+      validity({ from: alignedStart, until: validUntil }),
     ];
 
     if (alignedStart < datum.schedule.endTime) {
-      const asset = datum.schedule.vesting[0];
-      const vested = vestedQuantity(
-        asset.total,
-        datum.schedule.startTime,
-        datum.schedule.endTime,
-        alignedStart,
-      );
-      const remaining = asset.total - vested;
-      const contLovelace = remaining < lovelace ? remaining : lovelace;
-      parts.push(
-        output({
-          address: params.streamUtxo.output.address,
-          value: [{ unit: "lovelace", quantity: contLovelace.toString() }],
-          datum: { type: "inline", data: streamDatumToData(datum) },
-        }),
-      );
+      // Preserve >= (total - vested) for every vesting asset. Extra ADA is allowed; non-vesting tokens are not.
+      let value: { unit: string; quantity: string }[] = [];
+      let keptAda = 0n;
+      for (const asset of datum.schedule.vesting) {
+        const vested = vestedQuantity(
+          asset.total,
+          datum.schedule.startTime,
+          datum.schedule.endTime,
+          alignedStart,
+        );
+        const remaining = asset.total - vested;
+        const inUtxo = amountOf(params.streamUtxo, asset.policyId, asset.assetName);
+        const keep = remaining < inUtxo ? remaining : inUtxo;
+        if (keep > 0n) {
+          value = upsertAmount(value, unitOf(asset.policyId, asset.assetName), keep);
+          if (isAdaAsset(asset.policyId, asset.assetName)) keptAda = keep;
+        }
+      }
+      // Keep min ADA when there is value but ADA ended up below min (ledger safety). Validator allows extra ADA.
+      const currentAda = BigInt(value.find((a) => a.unit === "lovelace")?.quantity ?? "0");
+      if (value.length > 0 && currentAda < MIN_FEE_UTXO_LOVELACE) {
+        // Only bump if UTxO has enough ADA available to satisfy it; otherwise keep what we can.
+        const inAda = amountOf(params.streamUtxo, "", "");
+        const bump = inAda < MIN_FEE_UTXO_LOVELACE ? inAda : MIN_FEE_UTXO_LOVELACE;
+        if (bump > currentAda) value = upsertAmount(value, "lovelace", bump);
+      }
+      // If no vesting assets remain (should not happen before end), keep nothing.
+      if (value.length > 0) {
+        parts.push(
+          output({
+            address: params.streamUtxo.output.address,
+            value,
+            datum: { type: "inline", data: streamDatumToData(datum) },
+          }),
+        );
+      }
     }
 
     return this.builder.build(parts, { payer: this.wallet });
@@ -397,7 +546,7 @@ export class LiquiVestContract {
     const seenSigners = new Set<string>();
 
     for (const streamUtxo of params.streamUtxos) {
-      const { datum, lovelace } = this.decodeStreamUtxo(streamUtxo);
+      const { datum } = this.decodeStreamUtxo(streamUtxo);
       if (datum.schedule.beneficiary.kind !== "key") {
         throw new Error("Beneficiary must be a verification key for direct claim");
       }
@@ -413,23 +562,118 @@ export class LiquiVestContract {
         }),
       );
       if (alignedStart < datum.schedule.endTime) {
-        const asset = datum.schedule.vesting[0];
-        const vested = vestedQuantity(
-          asset.total,
-          datum.schedule.startTime,
-          datum.schedule.endTime,
-          alignedStart,
-        );
-        const remaining = asset.total - vested;
-        const contLovelace = remaining < lovelace ? remaining : lovelace;
-        parts.push(
-          output({
-            address: streamUtxo.output.address,
-            value: [{ unit: "lovelace", quantity: contLovelace.toString() }],
-            datum: { type: "inline", data: streamDatumToData(datum) },
-          }),
+        let value: { unit: string; quantity: string }[] = [];
+        for (const asset of datum.schedule.vesting) {
+          const vested = vestedQuantity(
+            asset.total,
+            datum.schedule.startTime,
+            datum.schedule.endTime,
+            alignedStart,
+          );
+          const remaining = asset.total - vested;
+          const inUtxo = amountOf(streamUtxo, asset.policyId, asset.assetName);
+          const keep = remaining < inUtxo ? remaining : inUtxo;
+          if (keep > 0n) {
+            value = upsertAmount(value, unitOf(asset.policyId, asset.assetName), keep);
+          }
+        }
+        const currentAda = BigInt(value.find((a) => a.unit === "lovelace")?.quantity ?? "0");
+        if (value.length > 0 && currentAda < MIN_FEE_UTXO_LOVELACE) {
+          const inAda = amountOf(streamUtxo, "", "");
+          const bump = inAda < MIN_FEE_UTXO_LOVELACE ? inAda : MIN_FEE_UTXO_LOVELACE;
+          if (bump > currentAda) value = upsertAmount(value, "lovelace", bump);
+        }
+        if (value.length > 0) {
+          parts.push(
+            output({
+              address: streamUtxo.output.address,
+              value,
+              datum: { type: "inline", data: streamDatumToData(datum) },
+            }),
+          );
+        }
+      }
+    }
+
+    return this.builder.build(parts, { payer: this.wallet });
+  }
+
+  async cancelStream(params: {
+    streamUtxo: UTxO;
+    /** Required when vested-but-unclaimed funds are still owed to beneficiary. */
+    beneficiaryAddress?: string;
+    nowMs?: number;
+  }): Promise<BuiltTx> {
+    const { datum, lovelace } = this.decodeStreamUtxo(params.streamUtxo);
+    if (datum.schedule.locker.kind !== "key") {
+      throw new Error("Locker must be a verification key for direct cancel");
+    }
+    const now = params.nowMs ?? (await chainTime(this.provider));
+    if (now <= datum.schedule.recoveryTime) {
+      throw new Error("Stream cannot be cancelled before recoveryTime");
+    }
+    const validFrom = Math.max(
+      slotStart(this.builder, now),
+      datum.schedule.recoveryTime + 1_000,
+    );
+    const validUntil = validFrom + 120_000;
+
+    const owedByAsset = datum.schedule.vesting.map((asset) => {
+      const vestedAtUb = vestedQuantity(
+        asset.total,
+        datum.schedule.startTime,
+        datum.schedule.endTime,
+        validUntil,
+      );
+      const unvested = asset.total - vestedAtUb;
+      const inUtxo =
+        asset.policyId === "" && asset.assetName === ""
+          ? lovelace
+          : BigInt(
+              params.streamUtxo.output.amount.find(
+                (a) => a.unit === `${asset.policyId}${asset.assetName}`,
+              )?.quantity ?? "0",
+            );
+      const owed = inUtxo > unvested ? inUtxo - unvested : 0n;
+      return { ...asset, owed };
+    });
+    const owedAssets = owedByAsset.filter((a) => a.owed > 0n);
+
+    const parts: PartEntry[] = [
+      spend.plutus({
+        utxo: params.streamUtxo,
+        script: { code: this.streamScript, version: "V3" },
+        redeemer: { data: streamRedeemer.cancel() },
+      }),
+      guard.pubKey({ keyHash: datum.schedule.locker.hash }),
+      validity({ from: validFrom, until: validUntil }),
+    ];
+
+    if (owedAssets.length > 0) {
+      if (!params.beneficiaryAddress) {
+        throw new Error(
+          "beneficiaryAddress is required to return vested-but-unclaimed funds on cancel",
         );
       }
+      this.addressMatchesCredential(params.beneficiaryAddress, datum.schedule.beneficiary, "beneficiaryAddress");
+      const ownRefData = mOutputReference(
+        params.streamUtxo.input.txHash,
+        params.streamUtxo.input.outputIndex,
+      );
+      const payoutValue = owedAssets.map((a) => ({
+        unit: unitOf(a.policyId, a.assetName),
+        quantity: (isAdaAsset(a.policyId, a.assetName) && a.owed < MIN_FEE_UTXO_LOVELACE
+          ? MIN_FEE_UTXO_LOVELACE
+          : a.owed
+        ).toString(),
+      }));
+      parts.push(
+        output({
+          address: params.beneficiaryAddress,
+          value: payoutValue,
+          datum: { type: "inline", data: ownRefData },
+        }),
+      );
     }
 
     return this.builder.build(parts, { payer: this.wallet });
@@ -440,24 +684,31 @@ export class LiquiVestContract {
     beneficiaryAddress: string;
     nowMs?: number;
   }): Promise<BuiltTx> {
-    const { datum, lovelace } = this.decodeStreamUtxo(params.streamUtxo);
+    const { datum } = this.decodeStreamUtxo(params.streamUtxo);
     if (datum.schedule.locker.kind !== "key") {
       throw new Error("Locker must be a verification key for direct revoke");
     }
+    // Validate beneficiary address matches datum (prevents accidental wrong payout destination)
+    this.addressMatchesCredential(params.beneficiaryAddress, datum.schedule.beneficiary, "beneficiaryAddress");
+
     const settingsRef = await this.fetchSettingsRef();
     const now = params.nowMs ?? (await chainTime(this.provider));
     const validFrom = slotStart(this.builder, now);
     const validUntil = validFrom + 120_000;
 
-    const asset = datum.schedule.vesting[0];
-    const vestedAtUb = vestedQuantity(
-      asset.total,
-      datum.schedule.startTime,
-      datum.schedule.endTime,
-      validUntil,
-    );
-    const unvested = asset.total - vestedAtUb;
-    const owed = lovelace > unvested ? lovelace - unvested : 0n;
+    const owedByAsset = datum.schedule.vesting.map((asset) => {
+      const vestedAtUb = vestedQuantity(
+        asset.total,
+        datum.schedule.startTime,
+        datum.schedule.endTime,
+        validUntil,
+      );
+      const unvested = asset.total - vestedAtUb;
+      const inUtxo = amountOf(params.streamUtxo, asset.policyId, asset.assetName);
+      const owed = inUtxo > unvested ? inUtxo - unvested : 0n;
+      return { ...asset, owed };
+    });
+    const owedAssets = owedByAsset.filter((a) => a.owed > 0n);
 
     const ownRefData = mOutputReference(
       params.streamUtxo.input.txHash,
@@ -475,12 +726,18 @@ export class LiquiVestContract {
       validity({ from: validFrom, until: validUntil }),
     ];
 
-    if (owed > 0n) {
-      const payout = owed < MIN_FEE_UTXO_LOVELACE ? MIN_FEE_UTXO_LOVELACE : owed;
+    if (owedAssets.length > 0) {
+      const payoutValue = owedAssets.map((a) => ({
+        unit: unitOf(a.policyId, a.assetName),
+        quantity: (isAdaAsset(a.policyId, a.assetName) && a.owed < MIN_FEE_UTXO_LOVELACE
+          ? MIN_FEE_UTXO_LOVELACE
+          : a.owed
+        ).toString(),
+      }));
       parts.push(
         output({
           address: params.beneficiaryAddress,
-          value: [{ unit: "lovelace", quantity: payout.toString() }],
+          value: payoutValue,
           datum: { type: "inline", data: ownRefData },
         }),
       );
@@ -619,12 +876,10 @@ export class LiquiVestContract {
     if (datum.buyoutAsk !== null) throw new Error("Stream is listed for buyout");
     const now = params.nowMs ?? (await chainTime(this.provider));
     const from = slotStart(this.builder, now);
-    if (!datum.revocable && from >= datum.schedule.startTime) {
-      throw new Error("Top-up only allowed while revocable or before start_time");
+    if (from >= datum.schedule.startTime) {
+      throw new Error("Top-up only allowed before start_time so vested amounts never change retroactively");
     }
-    const adaIdx = datum.schedule.vesting.findIndex(
-      (a) => a.policyId === "" && a.assetName === "",
-    );
+    const adaIdx = datum.schedule.vesting.findIndex((a) => isAdaAsset(a.policyId, a.assetName));
     if (adaIdx < 0) throw new Error("Stream has no ADA asset to top up");
     const vesting = datum.schedule.vesting.map((a, i) =>
       i === adaIdx ? { ...a, total: a.total + params.addedLovelace } : a,
@@ -633,10 +888,10 @@ export class LiquiVestContract {
       ...datum,
       schedule: { ...datum.schedule, vesting },
     };
-    const amount = params.streamUtxo.output.amount.map((a) =>
-      a.unit === "lovelace"
-        ? { ...a, quantity: (BigInt(a.quantity) + params.addedLovelace).toString() }
-        : a,
+    const amount = upsertAmount(
+      params.streamUtxo.output.amount,
+      "lovelace",
+      amountOf(params.streamUtxo, "", "") + params.addedLovelace,
     );
     const parts: PartEntry[] = [
       spend.plutus({
@@ -645,7 +900,7 @@ export class LiquiVestContract {
         redeemer: { data: streamRedeemer.topUp(params.addedLovelace) },
       }),
       guard.pubKey({ keyHash: datum.schedule.locker.hash }),
-      validity({ from, until: from + 120_000 }),
+      validity({ from, until: Math.min(from + 120_000, datum.schedule.startTime - 1) }),
       output({
         address: params.streamUtxo.output.address,
         value: amount,
@@ -657,8 +912,10 @@ export class LiquiVestContract {
 
   async buyoutStream(params: {
     streamUtxo: UTxO;
-    sellerAddress: string;
-    feeCollectorAddress: string;
+    /** Defaults to the listed beneficiary (seller) address derived from datum. */
+    sellerAddress?: string;
+    /** Defaults to the protocol fee collector from settings. */
+    feeCollectorAddress?: string;
     newBeneficiaryCredential?: Credential;
   }): Promise<BuiltTx> {
     const { datum } = this.decodeStreamUtxo(params.streamUtxo);
@@ -666,6 +923,8 @@ export class LiquiVestContract {
       throw new Error("Stream is not listed for buyout");
     }
     const settingsRef = await this.fetchSettingsRef();
+    const sellerAddress = this.resolveSellerAddress(datum, params.sellerAddress);
+    const feeCollector = await this.resolveFeeCollectorAddress(params.feeCollectorAddress);
     const { changeAddress } = await this.builder.readPayer(this.wallet);
     const newBeneficiary =
       params.newBeneficiaryCredential ?? keyCredentialFromAddress(changeAddress);
@@ -695,7 +954,7 @@ export class LiquiVestContract {
         redeemer: { data: streamRedeemer.buyoutStream(newBeneficiary) },
       }),
       output({
-        address: params.sellerAddress,
+        address: sellerAddress,
         value: [{ unit: "lovelace", quantity: sellerNet.toString() }],
         datum: { type: "inline", data: ownRefData },
       }),
@@ -719,7 +978,7 @@ export class LiquiVestContract {
     if (fee > 0n) {
       parts.push(
         output({
-          address: params.feeCollectorAddress,
+          address: feeCollector.address,
           value: [{ unit: "lovelace", quantity: fee.toString() }],
           datum: { type: "inline", data: ownRefData },
         }),
@@ -732,9 +991,12 @@ export class LiquiVestContract {
   async acceptOffer(params: {
     streamUtxo: UTxO;
     priceLovelace: bigint;
-    sellerAddress: string;
-    feeCollectorAddress: string;
+    /** Defaults to the listed beneficiary (seller) address derived from datum. */
+    sellerAddress?: string;
+    /** Defaults to the protocol fee collector from settings. */
+    feeCollectorAddress?: string;
     buyerKeyHash: string;
+    /** Defaults to on-chain settings buyoutFeeBps. */
     buyoutFeeBps?: number;
   }): Promise<BuiltTx> {
     const { datum, lovelace } = this.decodeStreamUtxo(params.streamUtxo);
@@ -745,9 +1007,19 @@ export class LiquiVestContract {
       throw new Error("Beneficiary must be a verification key");
     }
     const settingsRef = await this.fetchSettingsRef();
+    if (
+      params.buyoutFeeBps !== undefined &&
+      params.buyoutFeeBps !== settingsRef.params.buyoutFeeBps
+    ) {
+      throw new Error(
+        `buyoutFeeBps must match on-chain settings (${settingsRef.params.buyoutFeeBps})`,
+      );
+    }
+    const sellerAddress = this.resolveSellerAddress(datum, params.sellerAddress);
+    const feeCollector = await this.resolveFeeCollectorAddress(params.feeCollectorAddress);
     const { fee, sellerNet } = computeBuyoutSplit(
       params.priceLovelace,
-      params.buyoutFeeBps ?? 30,
+      settingsRef.params.buyoutFeeBps,
     );
 
     const ownRefData = mOutputReference(
@@ -774,11 +1046,11 @@ export class LiquiVestContract {
       guard.pubKey({ keyHash: params.buyerKeyHash }),
       output({
         address: params.streamUtxo.output.address,
-        value: [{ unit: "lovelace", quantity: lovelace.toString() }],
+        value: params.streamUtxo.output.amount,
         datum: { type: "inline", data: streamDatumToData(nextDatum) },
       }),
       output({
-        address: params.sellerAddress,
+        address: sellerAddress,
         value: [{ unit: "lovelace", quantity: sellerNet.toString() }],
         datum: { type: "inline", data: ownRefData },
       }),
@@ -787,7 +1059,7 @@ export class LiquiVestContract {
     if (fee > 0n) {
       parts.push(
         output({
-          address: params.feeCollectorAddress,
+          address: feeCollector.address,
           value: [{ unit: "lovelace", quantity: fee.toString() }],
           datum: { type: "inline", data: ownRefData },
         }),

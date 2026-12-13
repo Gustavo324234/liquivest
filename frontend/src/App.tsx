@@ -1,10 +1,12 @@
-﻿import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { BrowserWallet, deserializeAddress } from "@meshsdk/core";
 import {
   computeBuyoutSplit,
   type DecodedStream,
   launchSettings,
   LiquiVestContract,
+  PREPROD_DEFAULT_DEPLOYMENT,
+  PREPROD_DEFAULT_TREASURY_STAKE_HASH,
   ProtocolSettings,
   type SettingsDeployment,
   type SettingsState,
@@ -44,7 +46,7 @@ type FilterMode = "all" | "payer" | "beneficiary" | "buyout";
 
 export default function App() {
   const { lang, setLang, t } = useI18n();
-  const { provider, label: providerLabel, network } = useMemo(
+  const { provider, label: providerLabel, network, marketplaceApiUrl } = useMemo(
     () => createFrontendProvider(),
     [],
   );
@@ -59,12 +61,23 @@ export default function App() {
 
   const [deployment, setDeployment] = useState<SettingsDeployment | null>(() => {
     const saved = localStorage.getItem("liquivest_settings_deployment");
-    return saved ? (JSON.parse(saved) as SettingsDeployment) : null;
+    return saved
+      ? (JSON.parse(saved) as SettingsDeployment)
+      : network === "preprod"
+        ? PREPROD_DEFAULT_DEPLOYMENT
+        : null;
   });
   const [settingsState, setSettingsState] = useState<SettingsState | null>(null);
+  const [adminFeeBps, setAdminFeeBps] = useState("30");
+  const [adminFeeCollector, setAdminFeeCollector] = useState("");
+  const [adminMaxValidityMs, setAdminMaxValidityMs] = useState("600000");
+  const [adminPaused, setAdminPaused] = useState(false);
   const [streams, setStreams] = useState<DecodedStream[]>([]);
+  const [marketSource, setMarketSource] = useState<"api" | "stake" | "mixed">("stake");
   const [filter, setFilter] = useState<FilterMode>("all");
-  const [lookupStakeHash, setLookupStakeHash] = useState("");
+  const [lookupStakeHash, setLookupStakeHash] = useState(() =>
+    network === "preprod" ? PREPROD_DEFAULT_TREASURY_STAKE_HASH : "",
+  );
 
   // Create stream form
   const [benAddr, setBenAddr] = useState("");
@@ -86,36 +99,104 @@ export default function App() {
     }
   }, []);
 
+  const readonlyWallet = useMemo(
+    () =>
+      ({
+        getChangeAddress: async () => "",
+        getUtxos: async () => [],
+        getCollateral: async () => [],
+      }) as unknown as BrowserWallet,
+    [],
+  );
+
   const contract = useMemo(() => {
-    if (!wallet || !deployment) return null;
+    if (!deployment) return null;
+    const w = wallet ?? readonlyWallet;
     const settings = new ProtocolSettings({
       provider,
-      wallet,
+      wallet: w,
       network,
       deployment,
     });
     return new LiquiVestContract({
       provider,
       network,
-      wallet,
+      wallet: w,
       settings: settings.ref,
     });
-  }, [wallet, deployment, provider, network]);
+  }, [wallet, readonlyWallet, deployment, provider, network]);
 
   const settingsClient = useMemo(() => {
-    if (!wallet || !deployment) return null;
-    return new ProtocolSettings({ provider, wallet, network, deployment });
-  }, [wallet, deployment, provider, network]);
+    if (!deployment) return null;
+    return new ProtocolSettings({ provider, wallet: wallet ?? readonlyWallet, network, deployment });
+  }, [wallet, readonlyWallet, deployment, provider, network]);
+
+  function fmtAda(n: bigint) {
+    return (Number(n) / 1_000_000).toFixed(2);
+  }
+  function fmtDate(ms: number) {
+    return new Date(ms).toLocaleString();
+  }
+  function fmtRelative(ms: number, now = Date.now()) {
+    const diff = ms - now;
+    const abs = Math.abs(diff);
+    const mins = Math.round(abs / 60000);
+    const hrs = Math.floor(mins / 60);
+    const days = Math.floor(hrs / 24);
+    const label = days > 0 ? `${days}d ${hrs % 24}h` : hrs > 0 ? `${hrs}h ${mins % 60}m` : `${mins}m`;
+    return diff >= 0 ? `in ${label}` : `${label} ago`;
+  }
 
   const refreshData = useCallback(async () => {
     if (!contract || !settingsClient) return;
     try {
       const s = await settingsClient.read();
       setSettingsState(s);
+      setAdminFeeBps(String(s.current.buyoutFeeBps));
+      setAdminFeeCollector(s.current.feeCollector);
+      setAdminMaxValidityMs(String(s.current.maxValidityMs));
+      setAdminPaused(s.current.paused);
     } catch {
       // Settings not yet indexed
     }
     try {
+      const seen = new Set<string>();
+      const merged: DecodedStream[] = [];
+      let usedApi = false;
+
+      // LV-NEXT-08 MVP: optional read-only indexer API for global marketplace discovery.
+      // Expected: [{txHash, outputIndex}] or {items:[{txHash,outputIndex}]}
+      if (marketplaceApiUrl) {
+        try {
+          const res = await fetch(`${marketplaceApiUrl}/listings?status=listed`);
+          if (res.ok) {
+            const data = await res.json();
+            const rows: Array<{ txHash?: string; outputIndex?: number | string }> = Array.isArray(data)
+              ? data
+              : Array.isArray((data as { items?: unknown[] })?.items)
+                ? ((data as { items: Array<{ txHash?: string; outputIndex?: number | string }> }).items)
+                : [];
+            for (const r of rows.slice(0, 100)) {
+              if (!r?.txHash) continue;
+              const idx = Number(r.outputIndex);
+              if (!Number.isFinite(idx) || idx < 0) continue;
+              try {
+                const utxos = await (provider as unknown as { fetchUTxOs: (hash: string) => Promise<DecodedStream["utxo"][]> }).fetchUTxOs(r.txHash);
+                const utxo = utxos.find((u) => u.input.txHash === r.txHash && u.input.outputIndex === idx);
+                if (!utxo?.output?.plutusData) continue;
+                const item = contract.decodeStreamUtxo(utxo);
+                const key = `${item.utxo.input.txHash}#${item.utxo.input.outputIndex}`;
+                if (!seen.has(key)) { seen.add(key); merged.push(item); usedApi = true; }
+              } catch {
+                // ignore bad/foreign row
+              }
+            }
+          }
+        } catch {
+          // fallback to stake-based discovery
+        }
+      }
+
       const extraStake = lookupStakeHash.trim().toLowerCase();
       const stakeHashes = [stakeHash, extraStake].filter(
         (v, i, arr): v is string => Boolean(v) && arr.indexOf(v) === i,
@@ -124,8 +205,6 @@ export default function App() {
       const stakedLists = await Promise.all(
         stakeHashes.map((sh) => contract.fetchStreams(sh)),
       );
-      const seen = new Set<string>();
-      const merged: DecodedStream[] = [];
       for (const item of [...stakedLists.flat(), ...baseStreams]) {
         const key = `${item.utxo.input.txHash}#${item.utxo.input.outputIndex}`;
         if (!seen.has(key)) {
@@ -133,11 +212,18 @@ export default function App() {
           merged.push(item);
         }
       }
+
+      if (marketplaceApiUrl && usedApi) {
+        const stakeDiscoveredCount = [...stakedLists.flat(), ...baseStreams].length;
+        setMarketSource(stakeDiscoveredCount > 0 ? "mixed" : "api");
+      } else {
+        setMarketSource("stake");
+      }
       setStreams(merged);
     } catch {
       // Ignore transient fetch errors
     }
-  }, [contract, settingsClient, stakeHash, lookupStakeHash]);
+  }, [contract, settingsClient, stakeHash, lookupStakeHash, marketplaceApiUrl, provider]);
 
   useEffect(() => {
     refreshData();
@@ -234,6 +320,48 @@ export default function App() {
     await submitBuiltTx(t.actionApplySettings, () => settingsClient.apply());
   }
 
+  function normalizeCollectorInput(v: string): string | null {
+    const raw = v.trim();
+    if (/^[0-9a-fA-F]{56}$/.test(raw)) return raw.toLowerCase();
+    try {
+      const info = deserializeAddress(raw);
+      if (info.pubKeyHash && /^[0-9a-fA-F]{56}$/.test(info.pubKeyHash)) return info.pubKeyHash.toLowerCase();
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
+  async function handleProposeSettings() {
+    if (!settingsClient || !settingsState) return;
+    const bps = Number(adminFeeBps);
+    if (!Number.isInteger(bps) || bps < 0 || bps > 500) {
+      setStatusMsg(t.txFailed(t.adminPropose, t.adminBadBps));
+      return;
+    }
+    const feeCollector = normalizeCollectorInput(adminFeeCollector);
+    if (!feeCollector) {
+      setStatusMsg(t.txFailed(t.adminPropose, t.adminBadCollector));
+      return;
+    }
+    const maxValidityMs = Number(adminMaxValidityMs);
+    if (!Number.isInteger(maxValidityMs) || maxValidityMs <= 0) {
+      setStatusMsg(t.txFailed(t.adminPropose, t.adminBadMaxValidity));
+      return;
+    }
+    const next = { paused: adminPaused, buyoutFeeBps: bps, feeCollector, maxValidityMs };
+    const cur = settingsState.current;
+    const unchanged = next.paused===cur.paused && next.buyoutFeeBps===cur.buyoutFeeBps && next.feeCollector===cur.feeCollector && next.maxValidityMs===cur.maxValidityMs;
+    if (unchanged) {
+      setStatusMsg(t.txFailed(t.adminPropose, "No changes"));
+      return;
+    }
+    const diff = `paused: ${cur.paused} -> ${next.paused}\nfeeBps: ${cur.buyoutFeeBps} -> ${next.buyoutFeeBps}\nfeeCollector: ${cur.feeCollector} -> ${next.feeCollector}\nmaxValidityMs: ${cur.maxValidityMs} -> ${next.maxValidityMs}`;
+    const ok = confirm(`${t.adminPropose}\n\n${diff}`);
+    if (!ok) return;
+    await submitBuiltTx(t.adminPropose, async () => (await settingsClient.proposeParams(next)).built);
+  }
+
   function vestedAmount(total: bigint, start: number, end: number, now: number): bigint {
     if (now <= start) return 0n;
     if (now >= end) return total;
@@ -286,15 +414,41 @@ export default function App() {
   async function handleCreateStream(e: React.FormEvent) {
     e.preventDefault();
     if (!contract) return;
+    const beneficiaryAddress = benAddr.trim();
+    if (!beneficiaryAddress) {
+      setStatusMsg(t.txFailed(t.actionCreateStream, t.errBeneficiaryRequired));
+      return;
+    }
+    const amountNum = Number(amountAda);
+    if (!Number.isFinite(amountNum) || amountNum <= 0) {
+      setStatusMsg(t.txFailed(t.actionCreateStream, t.errAmountPositive));
+      return;
+    }
+    const amountLovelace = BigInt(Math.floor(amountNum * 1_000_000));
+    if (amountLovelace < 2_000_000n) {
+      setStatusMsg(t.txFailed(t.actionCreateStream, t.errAmountMinUtxo));
+      return;
+    }
+    const durationNum = Number(durationMin);
+    if (!Number.isFinite(durationNum) || durationNum <= 0) {
+      setStatusMsg(t.txFailed(t.actionCreateStream, t.errDurationPositive));
+      return;
+    }
     const now = Date.now();
-    const durationMs = Number(durationMin) * 60_000;
-    const amountLovelace = BigInt(Math.floor(Number(amountAda) * 1_000_000));
+    const durationMs = Math.round(durationNum * 60_000);
+    const end = now + durationMs;
+    const recovery = end + 365 * 24 * 60 * 60 * 1000;
+    if (!(now < end && end < recovery)) {
+      setStatusMsg(t.txFailed(t.actionCreateStream, t.errInvalidSchedule));
+      return;
+    }
     await submitBuiltTx(t.actionCreateStream, () =>
       contract.createStream({
-        beneficiaryAddress: benAddr.trim(),
+        beneficiaryAddress,
         amountLovelace,
         startTimeMs: now,
-        endTimeMs: now + durationMs,
+        endTimeMs: end,
+        recoveryTimeMs: recovery,
         revocable,
         preserveCallerStake: preserveStake,
       }),
@@ -394,6 +548,46 @@ export default function App() {
               {t.viewOnCardanoscan}
             </a>
           )}
+        </div>
+      )}
+
+      {/* Settings Governance (Admin) */}
+      {deployment && settingsState && (
+        <div style={cardStyle}>
+          <div style={{ display: "flex", justifyContent: "space-between", gap: 12, flexWrap: "wrap", alignItems: "center" }}>
+            <h2 style={{ margin: 0, fontSize: 17 }}>{t.adminTitle}</h2>
+            <div style={{ fontSize: 12, color: "#94a3b8" }}>{t.adminOwner}: <code>{deployment.authKeyHash.slice(0, 12)}...</code></div>
+          </div>
+          {pkh && pkh !== deployment.authKeyHash && (
+            <div style={{ marginTop: 8, fontSize: 12, color: "#fca5a5" }}>{t.adminNotOwner}</div>
+          )}
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", gap: 12, marginTop: 12 }}>
+            <label style={{ fontSize: 12, color: "#94a3b8" }}>{t.adminFeeBps}
+              <input style={inputStyle} type="number" min="0" max="500" value={adminFeeBps} onChange={(e) => setAdminFeeBps(e.target.value)} />
+            </label>
+            <label style={{ fontSize: 12, color: "#94a3b8" }}>{t.adminFeeCollector}
+              <input style={inputStyle} value={adminFeeCollector} onChange={(e) => setAdminFeeCollector(e.target.value)} placeholder="key hash or addr..." />
+            </label>
+            <label style={{ fontSize: 12, color: "#94a3b8" }}>{t.adminMaxValidityMs}
+              <input style={inputStyle} type="number" min="1" value={adminMaxValidityMs} onChange={(e) => setAdminMaxValidityMs(e.target.value)} />
+            </label>
+            <label style={{ fontSize: 13, display: "flex", gap: 8, alignItems: "center", marginTop: 18 }}>
+              <input type="checkbox" checked={adminPaused} onChange={(e) => setAdminPaused(e.target.checked)} /> {t.paused}
+            </label>
+          </div>
+          <div style={{ display: "flex", gap: 10, marginTop: 12, flexWrap: "wrap", alignItems: "center" }}>
+            <button style={btnStyle} disabled={busy || !settingsClient || (pkh !== deployment.authKeyHash)} onClick={() => void handleProposeSettings()}>{t.adminPropose}</button>
+            {settingsState.pending && (
+              <button style={{ ...btnStyle, background: "#059669" }} disabled={busy || !settingsClient || (pkh !== deployment.authKeyHash)} onClick={() => void handleApplySettings()}>{t.adminApply}</button>
+            )}
+            <div style={{ fontSize: 12, color: "#94a3b8" }}>
+              {settingsState.pending ? (
+                <>
+                  <strong>{t.adminPending}:</strong> fee={settingsState.pending.params.buyoutFeeBps}bps, paused={String(settingsState.pending.params.paused)}, max={settingsState.pending.params.maxValidityMs}ms, {t.adminApplyAfter} {fmtDate(settingsState.pending.applyAfter)} ({fmtRelative(settingsState.pending.applyAfter, nowMs)})
+                </>
+              ) : t.adminNoPending}
+            </div>
+          </div>
         </div>
       )}
 
@@ -578,13 +772,30 @@ export default function App() {
             {filteredStreams.map((s) => {
               const id = `${s.utxo.input.txHash}#${s.utxo.input.outputIndex}`;
               const totalAda = Number(s.lovelace) / 1_000_000;
-              const { startTime, endTime } = s.datum.schedule;
+              const { startTime, endTime, recoveryTime } = s.datum.schedule;
               const pct = Math.max(0, Math.min(100, ((nowMs - startTime) / (endTime - startTime)) * 100));
               const askAda = s.datum.buyoutAsk ? Number(s.datum.buyoutAsk) / 1_000_000 : null;
               const discountPct = askAda ? (((totalAda - askAda) / totalAda) * 100).toFixed(1) : null;
               const split = s.datum.buyoutAsk && settingsState
                 ? computeBuyoutSplit(s.datum.buyoutAsk, settingsState.current.buyoutFeeBps)
                 : null;
+              const isListed = s.datum.buyoutAsk !== null;
+              const listingExpired = isListed && s.datum.buyoutDeadline !== null && nowMs > s.datum.buyoutDeadline;
+              const fullyVested = nowMs >= endTime;
+              const recoverable = nowMs > recoveryTime;
+              const paused = settingsState?.current.paused ?? false;
+              const canClaimNow = !isListed || fullyVested;
+              const claimReason = !canClaimNow ? t.reasonListedNotEnded : undefined;
+              const canList = !s.datum.revocable && !isListed && !paused;
+              const listReason = paused ? t.reasonPaused : undefined;
+              const canBuyout = isListed && !listingExpired && !paused;
+              const buyoutReason = paused ? t.reasonPaused : listingExpired ? t.reasonListingExpired : undefined;
+              const canCancel = recoverable;
+              const cancelReason = !recoverable ? t.reasonNotRecoverable : undefined;
+
+              const badge = (label: string, bg: string) => (
+                <span style={{ fontSize: 12, marginLeft: 6, padding: "2px 6px", borderRadius: 4, background: bg }}>{label}</span>
+              );
 
               return (
                 <div key={id} style={{ background: "#0b1020", border: "1px solid #1e293b", borderRadius: 8, padding: 12 }}>
@@ -595,6 +806,10 @@ export default function App() {
                       <span style={{ fontSize: 12, padding: "2px 6px", borderRadius: 4, background: s.datum.revocable ? "#78350f" : "#14532d" }}>
                         {s.datum.revocable ? t.revocable : t.confirmed}
                       </span>
+                      {badge(fullyVested ? t.statusFullyVested : t.statusActive, fullyVested ? "#166534" : "#1e40af")}
+                      {isListed && badge(listingExpired ? t.statusExpiredListing : t.statusListed, listingExpired ? "#7f1d1d" : "#1e3a8a")}
+                      {recoverable && badge(t.statusRecoverable, "#92400e")}
+                      {paused && (isListed || (!s.datum.revocable && !isListed)) && badge(t.statusPausedBlocked, "#6b21a8")}
                       {askAda !== null && (
                         <span style={{ fontSize: 12, marginLeft: 6, padding: "2px 6px", borderRadius: 4, background: "#1e3a8a" }}>
                           {t.forSale(String(askAda), discountPct ?? "0.0")}
@@ -604,28 +819,36 @@ export default function App() {
                     <div style={{ fontSize: 12, color: "#64748b" }}>{id.slice(0, 18)}...</div>
                   </div>
 
+                  <div style={{ fontSize: 12, color: "#94a3b8", marginTop: 6, display: "grid", gap: 2 }}>
+                    <div>{t.starts}: <span style={{ color: "#cbd5e1" }}>{fmtDate(startTime)}</span> <span style={{ color: "#64748b" }}>({fmtRelative(startTime, nowMs)})</span></div>
+                    <div>{t.ends}: <span style={{ color: "#cbd5e1" }}>{fmtDate(endTime)}</span> <span style={{ color: "#64748b" }}>({fmtRelative(endTime, nowMs)})</span></div>
+                    <div>{t.recovery}: <span style={{ color: "#cbd5e1" }}>{fmtDate(recoveryTime)}</span> <span style={{ color: "#64748b" }}>({fmtRelative(recoveryTime, nowMs)})</span></div>
+                    <div>{t.deadline}: <span style={{ color: "#cbd5e1" }}>{s.datum.buyoutDeadline ? fmtDate(s.datum.buyoutDeadline) : t.noDeadline}</span>{s.datum.buyoutDeadline ? <span style={{ color: listingExpired ? "#fca5a5" : "#64748b" }}> ({fmtRelative(s.datum.buyoutDeadline, nowMs)})</span> : null}</div>
+                  </div>
+
                   {(() => {
                     const total = s.datum.schedule.vesting.find((a) => a.policyId === "" && a.assetName === "")?.total ?? s.lovelace;
                     const claimable = vestedAmount(total, s.datum.schedule.startTime, s.datum.schedule.endTime, nowMs > s.datum.schedule.endTime ? s.datum.schedule.endTime : nowMs);
                     const remaining = total - claimable;
                     return (
                       <div style={{ fontSize: 12, color: "#94a3b8", marginTop: 6, display: "flex", gap: 12, flexWrap: "wrap" }}>
-                        <span>{t.claimableNow}: <strong style={{ color: "#e5e7eb" }}>{(Number(claimable) / 1_000_000).toFixed(2)} ADA</strong></span>
-                        <span>{t.remaining}: <strong style={{ color: "#e5e7eb" }}>{(Number(remaining) / 1_000_000).toFixed(2)} ADA</strong></span>
+                        <span>{t.claimableNow}: <strong style={{ color: "#e5e7eb" }}>{fmtAda(claimable)} ADA</strong></span>
+                        <span>{t.remaining}: <strong style={{ color: "#e5e7eb" }}>{fmtAda(remaining)} ADA</strong></span>
                       </div>
                     );
                   })()}
 
                   {split && (
                     <div style={{ fontSize: 12, color: "#94a3b8", marginTop: 4 }}>
-                      {t.buyoutSplit((Number(split.sellerNet) / 1e6).toFixed(2), (Number(split.fee) / 1e6).toFixed(2))}
+                      {t.buyoutSplit(fmtAda(split.sellerNet), fmtAda(split.fee))}
                     </div>
                   )}
 
                   <div style={{ display: "flex", gap: 8, marginTop: 10, flexWrap: "wrap" }}>
                     <button
                       style={{ ...btnStyle, padding: "6px 10px", fontSize: 12 }}
-                      disabled={busy || !contract}
+                      disabled={busy || !contract || !canClaimNow}
+                      title={claimReason}
                       onClick={() => void handleClaimStream(s)}
                     >
                       {t.claimAccrued}
@@ -654,29 +877,50 @@ export default function App() {
                     {!s.datum.revocable && s.datum.buyoutAsk === null && (
                       <button
                         style={{ ...btnStyle, padding: "6px 10px", fontSize: 12, background: "#7c3aed" }}
-                        disabled={busy || !contract}
+                        disabled={busy || !contract || !canList}
+                        title={listReason}
                         onClick={() => {
                           const ask = prompt(t.promptAskPrice, String(Math.max(5, Math.floor(totalAda * 0.9))));
-                          if (ask) {
-                            const hours = prompt(t.promptDeadlineHours, "");
-                            const deadline =
-                              hours && Number(hours) > 0
-                                ? Date.now() + Math.floor(Number(hours) * 3_600_000)
-                                : undefined;
-                            submitBuiltTx(t.actionListBuyout, () =>
-                              contract!.listForBuyout({
-                                streamUtxo: s.utxo,
-                                askLovelace: BigInt(Math.floor(Number(ask) * 1_000_000)),
-                                deadline,
-                              }),
-                            );
+                          if (!ask) return;
+                          const askNum = Number(ask);
+                          if (!Number.isFinite(askNum) || askNum < 5) {
+                            setStatusMsg(t.txFailed(t.actionListBuyout, t.reasonAskMin));
+                            return;
                           }
+                          const askLovelace = BigInt(Math.floor(askNum * 1_000_000));
+                          const bps = settingsState?.current.buyoutFeeBps ?? 30;
+                          const splitPreview = computeBuyoutSplit(askLovelace, bps);
+                          if (splitPreview.sellerNet < 2_000_000n) {
+                            setStatusMsg(t.txFailed(t.actionListBuyout, t.reasonSellerNetMin));
+                            return;
+                          }
+                          const hours = prompt(t.promptDeadlineHours, "");
+                          let deadline: number | undefined;
+                          if (hours && hours.trim() !== "") {
+                            const h = Number(hours);
+                            if (!Number.isFinite(h) || h <= 0) {
+                              setStatusMsg(t.txFailed(t.actionListBuyout, t.reasonDeadlineFuture));
+                              return;
+                            }
+                            deadline = Date.now() + Math.floor(h * 3_600_000);
+                          }
+                          const ok = confirm(
+                            `${t.actionImpact}: ${t.actionListBuyout}\n\n` +
+                            `Ask: ${fmtAda(askLovelace)} ADA\n` +
+                            `Seller net: ${fmtAda(splitPreview.sellerNet)} ADA\n` +
+                            `Fee: ${fmtAda(splitPreview.fee)} ADA\n` +
+                            `${t.deadline}: ${deadline ? fmtDate(deadline) : t.noDeadline}`
+                          );
+                          if (!ok) return;
+                          submitBuiltTx(t.actionListBuyout, () =>
+                            contract!.listForBuyout({ streamUtxo: s.utxo, askLovelace, deadline }),
+                          );
                         }}
                       >
                         {t.listForBuyout}
                       </button>
                     )}
-                    {(s.datum.revocable || nowMs < s.datum.schedule.startTime) && s.datum.buyoutAsk === null && (
+                    {nowMs < s.datum.schedule.startTime && s.datum.buyoutAsk === null && (
                       <button
                         style={{ ...btnStyle, padding: "6px 10px", fontSize: 12, background: "#d97706" }}
                         disabled={busy || !contract}
@@ -690,6 +934,19 @@ export default function App() {
                         }}
                       >
                         {t.topUp}
+                      </button>
+                    )}
+                    {Date.now() > s.datum.schedule.recoveryTime && (
+                      <button
+                        style={{ ...btnStyle, padding: "6px 10px", fontSize: 12, background: "#b91c1c" }}
+                        disabled={busy || !contract || !canCancel}
+                        title={cancelReason}
+                        onClick={() => {
+                          const ben = prompt(t.promptBeneficiaryClawback, address);
+                          if (ben) submitBuiltTx(t.actionCancelStream, () => contract!.cancelStream({ streamUtxo: s.utxo, beneficiaryAddress: ben }));
+                        }}
+                      >
+                        {t.cancelAfterRecovery}
                       </button>
                     )}
                     {s.datum.buyoutAsk === null && (
@@ -731,18 +988,33 @@ export default function App() {
                         </button>
                         <button
                           style={{ ...btnStyle, padding: "6px 10px", fontSize: 12, background: "#059669" }}
-                          disabled={busy || !contract}
-                          onClick={() => {
-                            const seller = prompt(t.promptSellerAddress, address);
-                            const collector = prompt(t.promptFeeCollectorAddress, address);
-                            if (seller && collector) {
+                          disabled={busy || !contract || !canBuyout}
+                          title={buyoutReason}
+                          onClick={async () => {
+                            try {
+                              const sellerAddress = contract!.resolveSellerAddress(s.datum);
+                              const feeCollectorAddress = (await contract!.resolveFeeCollectorAddress()).address;
+                              const bps = settingsState?.current.buyoutFeeBps ?? 30;
+                              const split = computeBuyoutSplit(s.datum.buyoutAsk!, bps);
+                              const ok = confirm(
+                                `${t.actionImpact}: ${t.actionBuyout}\n\n` +
+                                `Ask: ${fmtAda(s.datum.buyoutAsk!)} ADA\n` +
+                                `Seller receives: ${fmtAda(split.sellerNet)} ADA\n` +
+                                `Protocol fee: ${fmtAda(split.fee)} ADA\n` +
+                                `Seller: ${sellerAddress}\n` +
+                                `Fee collector: ${feeCollectorAddress}\n` +
+                                `${t.deadline}: ${s.datum.buyoutDeadline ? fmtDate(s.datum.buyoutDeadline) : t.noDeadline}`
+                              );
+                              if (!ok) return;
                               submitBuiltTx(t.actionBuyout, () =>
                                 contract!.buyoutStream({
                                   streamUtxo: s.utxo,
-                                  sellerAddress: seller,
-                                  feeCollectorAddress: collector,
+                                  sellerAddress,
+                                  feeCollectorAddress,
                                 }),
                               );
+                            } catch (e) {
+                              setStatusMsg(t.txFailed(t.actionBuyout, e instanceof Error ? e.message : String(e)));
                             }
                           }}
                         >

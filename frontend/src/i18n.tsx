@@ -86,6 +86,46 @@ type Dict = {
   total: string;
   gasHint: string;
   missingGas: string;
+  adminTitle: string;
+  adminOwner: string;
+  adminNotOwner: string;
+  adminFeeBps: string;
+  adminFeeCollector: string;
+  adminMaxValidityMs: string;
+  adminPropose: string;
+  adminApply: string;
+  adminPending: string;
+  adminApplyAfter: string;
+  adminNoPending: string;
+  adminBadBps: string;
+  adminBadCollector: string;
+  adminBadMaxValidity: string;
+  errBeneficiaryRequired: string;
+  errAmountPositive: string;
+  errAmountMinUtxo: string;
+  errDurationPositive: string;
+  errInvalidSchedule: string;
+  reasonListedNotEnded: string;
+  reasonPaused: string;
+  reasonListingExpired: string;
+  reasonNotRecoverable: string;
+  statusFullyVested: string;
+  statusActive: string;
+  statusExpiredListing: string;
+  statusListed: string;
+  statusRecoverable: string;
+  statusPausedBlocked: string;
+  starts: string;
+  ends: string;
+  recovery: string;
+  deadline: string;
+  noDeadline: string;
+  reasonAskMin: string;
+  reasonSellerNetMin: string;
+  reasonDeadlineFuture: string;
+  actionImpact: string;
+  actionCancelStream: string;
+  cancelAfterRecovery: string;
 };
 
 const en: Dict = {
@@ -172,6 +212,46 @@ const en: Dict = {
   total: "Total",
   gasHint: "Claims require a small ADA balance in your wallet for network fee + collateral (Plutus).",
   missingGas: "Your wallet doesn't have enough ADA to pay the transaction fee/collateral. The stream funds are locked in the contract and can't be used as collateral. Send 5-10 tADA to this wallet and try again.",
+  adminTitle: "Protocol Governance",
+  adminOwner: "Owner",
+  adminNotOwner: "Only the settings auth key can propose or apply changes.",
+  adminFeeBps: "Buyout fee (bps)",
+  adminFeeCollector: "Fee collector address",
+  adminMaxValidityMs: "Max validity window (ms)",
+  adminPropose: "Propose Settings",
+  adminApply: "Apply Pending",
+  adminPending: "Pending proposal",
+  adminApplyAfter: "Apply after",
+  adminNoPending: "No pending proposal",
+  adminBadBps: "Fee bps must be between 0 and 500.",
+  adminBadCollector: "Invalid fee collector address.",
+  adminBadMaxValidity: "Max validity must be positive.",
+  errBeneficiaryRequired: "Beneficiary address is required.",
+  errAmountPositive: "Amount must be greater than 0.",
+  errAmountMinUtxo: "Amount must be at least 2 ADA.",
+  errDurationPositive: "Duration must be greater than 0.",
+  errInvalidSchedule: "Invalid schedule.",
+  reasonListedNotEnded: "Stream is listed for buyout and has not ended yet.",
+  reasonPaused: "Protocol is paused.",
+  reasonListingExpired: "Listing deadline has expired.",
+  reasonNotRecoverable: "Stream is not past recovery time yet.",
+  statusFullyVested: "Fully vested",
+  statusActive: "Active",
+  statusExpiredListing: "Expired listing",
+  statusListed: "Listed",
+  statusRecoverable: "Recoverable",
+  statusPausedBlocked: "Paused",
+  starts: "Starts",
+  ends: "Ends",
+  recovery: "Recovery",
+  deadline: "Deadline",
+  noDeadline: "No deadline",
+  reasonAskMin: "Ask price must be at least 5 ADA.",
+  reasonSellerNetMin: "Seller net proceeds must be at least 1.5 ADA.",
+  reasonDeadlineFuture: "Deadline must be in the future.",
+  actionImpact: "Action impact",
+  actionCancelStream: "Cancel Stream",
+  cancelAfterRecovery: "Cancel available after recovery time.",
 };
 
 const es: Dict = {
@@ -258,6 +338,46 @@ const es: Dict = {
   total: "Total",
   gasHint: "Para reclamar se necesita un pequeño saldo de ADA en tu wallet (fee + collateral de Plutus).",
   missingGas: "Tu wallet no tiene ADA suficiente para pagar la fee/collateral de la transacción. Los fondos del stream están bloqueados en el contrato y no se pueden usar como collateral. Enviá 5-10 tADA a esta wallet y volvé a intentar.",
+  adminTitle: "Gobernanza del Protocolo",
+  adminOwner: "Propietario",
+  adminNotOwner: "Solo la clave de autorización puede proponer o aplicar cambios.",
+  adminFeeBps: "Comisión de buyout (bps)",
+  adminFeeCollector: "Dirección recaudadora",
+  adminMaxValidityMs: "Ventana máxima de validez (ms)",
+  adminPropose: "Proponer Cambios",
+  adminApply: "Aplicar Pendiente",
+  adminPending: "Propuesta pendiente",
+  adminApplyAfter: "Aplicar después de",
+  adminNoPending: "Sin propuesta pendiente",
+  adminBadBps: "Los bps deben estar entre 0 y 500.",
+  adminBadCollector: "Dirección recaudadora inválida.",
+  adminBadMaxValidity: "La validez máxima debe ser positiva.",
+  errBeneficiaryRequired: "La dirección del beneficiario es obligatoria.",
+  errAmountPositive: "El monto debe ser mayor a 0.",
+  errAmountMinUtxo: "El monto debe ser al menos 2 ADA.",
+  errDurationPositive: "La duración debe ser mayor a 0.",
+  errInvalidSchedule: "Cronograma inválido.",
+  reasonListedNotEnded: "El stream está listado para buyout y aún no finalizó.",
+  reasonPaused: "El protocolo está en pausa.",
+  reasonListingExpired: "El plazo del listado expiró.",
+  reasonNotRecoverable: "El stream aún no superó el tiempo de recuperación.",
+  statusFullyVested: "Totalmente devengado",
+  statusActive: "Activo",
+  statusExpiredListing: "Listado expirado",
+  statusListed: "Listado",
+  statusRecoverable: "Recuperable",
+  statusPausedBlocked: "Pausado",
+  starts: "Inicio",
+  ends: "Fin",
+  recovery: "Recuperación",
+  deadline: "Vencimiento",
+  noDeadline: "Sin vencimiento",
+  reasonAskMin: "El precio pedido debe ser al menos 5 ADA.",
+  reasonSellerNetMin: "El neto para el vendedor debe ser al menos 1.5 ADA.",
+  reasonDeadlineFuture: "El vencimiento debe estar en el futuro.",
+  actionImpact: "Impacto de la acción",
+  actionCancelStream: "Cancelar Stream",
+  cancelAfterRecovery: "Cancelación disponible tras el tiempo de recuperación.",
 };
 
 const dicts: Record<Lang, Dict> = { en, es };

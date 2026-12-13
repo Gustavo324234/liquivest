@@ -154,6 +154,9 @@ validator stream(
       }
 
       Cancel -> {
+        // Post-recovery reclaim. The locker may only recover what is not owed
+        // to the beneficiary at the validity upper bound. Since end_time <
+        // recovery_time, fully-vested unclaimed funds are owed to the beneficiary.
         expect
           authorization.is_authorized(
             datum.schedule.locker,
@@ -162,10 +165,59 @@ validator stream(
           )
         expect datum.schedule.start_time < datum.schedule.end_time
         expect datum.schedule.end_time < datum.schedule.recovery_time
-        interval.is_entirely_after(
-          tx.validity_range,
-          datum.schedule.recovery_time,
-        )
+        expect bundle_well_formed(datum.schedule.vesting)
+        expect Finite(lb) = tx.validity_range.lower_bound.bound_type
+        expect Finite(ub) = tx.validity_range.upper_bound.bound_type
+        expect ub >= lb
+        expect interval.is_entirely_after(tx.validity_range, datum.schedule.recovery_time)
+
+        let owed_assets =
+          list.filter_map(
+            datum.schedule.vesting,
+            fn(asset) {
+              let unvested =
+                asset.total - vested_quantity(
+                  asset.total,
+                  datum.schedule.start_time,
+                  datum.schedule.end_time,
+                  ub,
+                )
+              let in_utxo =
+                assets.quantity_of(own_input.value, asset.policy, asset.name)
+              let owed =
+                if in_utxo > unvested {
+                  in_utxo - unvested
+                } else {
+                  0
+                }
+              if owed > 0 {
+                Some((asset.policy, asset.name, owed))
+              } else {
+                None
+              }
+            },
+          )
+
+        when owed_assets is {
+          [] -> True
+          _ -> {
+            let own_ref_data: Data = own_ref
+            list.any(
+              tx.outputs,
+              fn(ben_out) {
+                ben_out.address.payment_credential == datum.schedule.beneficiary && ben_out.datum == InlineDatum(
+                  own_ref_data,
+                ) && list.all(
+                  owed_assets,
+                  fn(item) {
+                    let (p, n, owed) = item
+                    assets.quantity_of(ben_out.value, p, n) >= owed
+                  },
+                )
+              },
+            )
+          }
+        }
       }
 
       Revoke -> {
@@ -319,8 +371,8 @@ validator stream(
       }
 
       TopUp { added_lovelace } -> {
-        // Locker adds ADA to the stream. Only while the stream is revocable or
-        // has not started yet, so already-vested amounts never jump retroactively.
+        // Locker adds ADA to the stream before it starts, so already-vested
+        // amounts can never jump retroactively (including in-course revocable streams).
         expect added_lovelace > 0
         expect datum.buyout_ask == None
         expect
@@ -329,8 +381,8 @@ validator stream(
             tx.extra_signatories,
             tx.withdrawals,
           )
-        expect Finite(now) = tx.validity_range.lower_bound.bound_type
-        expect datum.revocable || now < datum.schedule.start_time
+        expect Finite(ub) = tx.validity_range.upper_bound.bound_type
+        expect ub < datum.schedule.start_time
         expect
           list.any(
             datum.schedule.vesting,
@@ -1256,6 +1308,27 @@ test success_cancel_after_recovery_time() {
       buyout_ask: None,
       buyout_deadline: None,
     }
+  // After end_time the full remaining balance is vested and owed to beneficiary.
+  let tx =
+    Transaction {
+      ..placeholder,
+      inputs: [mk_stream_input(ref, 100_000_000, datum)],
+      outputs: [mk_payout(ben_pkh, 100_000_000, ref)],
+      extra_signatories: [locker_pkh],
+      validity_range: finite_range(3_500, 3_600),
+    }
+  stream.spend(test_settings_policy, test_settings_token_name, Some(datum), Cancel, ref, tx)
+}
+
+test fail_cancel_after_recovery_without_beneficiary_payout() fail {
+  let ref = mock_output_reference(0)
+  let datum =
+    StreamDatum {
+      schedule: base_schedule(100_000_000),
+      revocable: False,
+      buyout_ask: None,
+      buyout_deadline: None,
+    }
   let tx =
     Transaction {
       ..placeholder,
@@ -1615,7 +1688,21 @@ fn topup_tx(
   }
 }
 
-test success_topup_revocable_stream_mid_vesting() {
+test success_topup_revocable_before_start() {
+  let ref = mock_output_reference(0)
+  let datum = topup_datum(True, 100_000_000)
+  let tx = topup_tx(ref, datum, 130_000_000, 30_000_000, locker_pkh, 500)
+  stream.spend(
+    test_settings_policy,
+    test_settings_token_name,
+    Some(datum),
+    TopUp { added_lovelace: 30_000_000 },
+    ref,
+    tx,
+  )
+}
+
+test fail_topup_revocable_after_start() fail {
   let ref = mock_output_reference(0)
   let datum = topup_datum(True, 100_000_000)
   let tx = topup_tx(ref, datum, 130_000_000, 30_000_000, locker_pkh, 1_500)
@@ -1675,6 +1762,20 @@ test fail_topup_without_locker_signature() fail {
   let ref = mock_output_reference(0)
   let datum = topup_datum(True, 100_000_000)
   let tx = topup_tx(ref, datum, 130_000_000, 30_000_000, ben_pkh, 1_500)
+  stream.spend(
+    test_settings_policy,
+    test_settings_token_name,
+    Some(datum),
+    TopUp { added_lovelace: 30_000_000 },
+    ref,
+    tx,
+  )
+}
+
+test fail_topup_when_upper_bound_reaches_start() fail {
+  let ref = mock_output_reference(0)
+  let datum = topup_datum(True, 100_000_000)
+  let tx = topup_tx(ref, datum, 130_000_000, 30_000_000, locker_pkh, 900)
   stream.spend(
     test_settings_policy,
     test_settings_token_name,

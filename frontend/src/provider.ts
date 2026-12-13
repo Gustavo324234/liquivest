@@ -11,6 +11,7 @@ export type ProviderInfo = {
   provider: GiftCardProvider;
   label: string;
   network: "preprod" | "preview" | "mainnet";
+  marketplaceApiUrl?: string;
 };
 
 export function createFrontendProvider(): ProviderInfo {
@@ -41,26 +42,30 @@ export function createFrontendProvider(): ProviderInfo {
         }
       }
     }
+    const marketplaceApiUrl = (env.VITE_MARKETPLACE_API_URL || env.MARKETPLACE_API_URL || "").trim().replace(/\/+$/, "");
     return {
       provider: bf,
       label: `Demeter Blockfrost (${network})`,
       network,
+      marketplaceApiUrl: marketplaceApiUrl || undefined,
     };
   }
 
   const bfKey = (env.VITE_BLOCKFROST_API_KEY || env.BLOCKFROST_API_KEY || "").trim();
   if (bfKey) {
+    const marketplaceApiUrl = (env.VITE_MARKETPLACE_API_URL || env.MARKETPLACE_API_URL || "").trim().replace(/\/+$/, "");
     return {
       provider: new BlockfrostProvider(bfKey),
       label: `Blockfrost (${network})`,
       network,
+      marketplaceApiUrl: marketplaceApiUrl || undefined,
     };
   }
 
   const koiosKey = (env.VITE_KOIOS_API_KEY || env.KOIOS_API_KEY || "").trim();
 
   // Browser dev: avoid Koios CORS by calling same-origin Vite proxy paths.
-  if (import.meta.env.DEV) {
+  if (typeof window !== "undefined" && (import.meta.env.DEV || env.VITE_USE_KOIOS_PROXY === "true")) {
     const proxyPath =
       network === "mainnet"
         ? "/koios-mainnet/api/v1"
@@ -86,16 +91,20 @@ export function createFrontendProvider(): ProviderInfo {
         }
       }
     }
+    const marketplaceApiUrl = (env.VITE_MARKETPLACE_API_URL || env.MARKETPLACE_API_URL || "").trim().replace(/\/+$/, "");
     return {
       provider,
       label: `Koios via Vite proxy (${network})`,
       network,
+      marketplaceApiUrl: marketplaceApiUrl || undefined,
     };
   }
 
+  const marketplaceApiUrl = (env.VITE_MARKETPLACE_API_URL || env.MARKETPLACE_API_URL || "").trim().replace(/\/+$/, "");
   return {
     provider: koiosKey ? new KoiosProvider(koiosNetwork, koiosKey) : new KoiosProvider(koiosNetwork),
     label: `Koios (${network})`,
     network,
+    marketplaceApiUrl: marketplaceApiUrl || undefined,
   };
 }

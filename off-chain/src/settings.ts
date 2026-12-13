@@ -85,6 +85,18 @@ export type SettingsDeployment = {
   applyDelay: number;
 };
 
+export const PREPROD_DEFAULT_DEPLOYMENT: SettingsDeployment = {
+  seedUtxo: {
+    txHash: "57696a2f66d86b9aff9398e929d91fbb1af0db417ad538c99ff8e28e94f4a992",
+    outputIndex: 2,
+  },
+  authKeyHash: "3bf0f00f944a388c55f01e23dddc4ed68006a18b4fca4a92ff769ae6",
+  applyDelay: 0,
+};
+
+export const PREPROD_DEFAULT_TREASURY_STAKE_HASH =
+  "6df2b843202392311ac4c61319ca3f31d7fd8cde4f25d52b209b2116";
+
 export type LiquiVestParams = {
   paused: boolean;
   buyoutFeeBps: number;
