@@ -25,6 +25,8 @@
 | `LiquiVest` Stream Script Hash | `64f7d13d1102ef89365b29d1286f45c49cc9ae933471aca09d68f020` |
 | `LiquiVest` Script Address | *Derived per treasury `StakeCredential`* |
 | `Smart Wallet` Script Hash | *Derived per treasury `seedUtxo` + `Settings`* |
+| Landing & Financial Simulator | [https://liquivest.orioncrea.com](https://liquivest.orioncrea.com) |
+| Hosted `Preprod` dApp (CIP-30) | [https://liquivest.orioncrea.com/dapp/](https://liquivest.orioncrea.com/dapp/) |
 
 ## Quickstart
 
