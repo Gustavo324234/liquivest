@@ -6,6 +6,7 @@ import {
   cardanoscanBase,
   fmtAda,
   fmtRelative,
+  isStreamFullySolvent,
   shortHash,
   streamNativeAssets,
 } from "../utils.ts";
@@ -43,7 +44,7 @@ export function FactoringMarketTab({
 
   const listings = useMemo(() => {
     const active = streams
-      .filter((s) => s.datum.buyoutAsk !== null)
+      .filter((s) => s.datum.buyoutAsk !== null && nowMs < s.datum.schedule.endTime && isStreamFullySolvent(s, nowMs))
       .map((s) => {
         const ask = s.datum.buyoutAsk!;
         const y = calcImpliedYield({
@@ -140,6 +141,9 @@ export function FactoringMarketTab({
                     </td>
                     <td className="mono" style={{ fontWeight: 700 }}>
                       {fmtAda(s.lovelace)} ADA
+                      <div style={{ fontSize: 10, color: "#6ee7b7", fontWeight: 600 }}>
+                        {tr("100% Solvency Verified", "Solvencia 100% Verificada")}
+                      </div>
                       {nativeAssets.map((na) => (
                         <div key={`${na.policyId}${na.assetName}`} style={{ fontSize: 11, color: "#34d399" }}>
                           + {na.inUtxo.toString()} {na.label}
@@ -230,8 +234,8 @@ export function FactoringMarketTab({
               </div>
               <div className="lv-banner lv-banner-success" style={{ marginTop: 14 }}>
                 {tr(
-                  `Fixed Yield: ${y.impliedAprPct.toFixed(1)}% APR · Net Profit: +${fmtAda(y.netProfitLovelace)} ADA (${fmtRelative(selected.datum.schedule.endTime, nowMs)})`,
-                  `Rendimiento Fijo: ${y.impliedAprPct.toFixed(1)}% APR · Ganancia Neta: +${fmtAda(y.netProfitLovelace)} ADA (${fmtRelative(selected.datum.schedule.endTime, nowMs)})`,
+                  `Fixed Yield: ${y.impliedAprPct.toFixed(1)}% Gross APR (~${y.netSpreadAprPct.toFixed(1)}% net spread over 3% staking) · Profit: +${fmtAda(y.netProfitLovelace)} ADA (${fmtRelative(selected.datum.schedule.endTime, nowMs)})`,
+                  `Rendimiento Fijo: ${y.impliedAprPct.toFixed(1)}% APR Bruto (~${y.netSpreadAprPct.toFixed(1)}% spread neto sobre 3% staking) · Ganancia: +${fmtAda(y.netProfitLovelace)} ADA (${fmtRelative(selected.datum.schedule.endTime, nowMs)})`,
                 )}
               </div>
               <div style={{ display: "flex", gap: 10, justifyContent: "flex-end", marginTop: 16 }}>

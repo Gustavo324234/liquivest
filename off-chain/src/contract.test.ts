@@ -271,4 +271,134 @@ describe("LiquiVestContract pure helpers", () => {
     expect(capturedParts[0].output.amount.multiasset[tusdmPolicy][tusdmHex]).toBe("5000");
     expect(capturedParts[1].output.amount.coin).toBe("10000000");
   });
+
+  it("supports revocable milestone splitStream by locker and rejects locker split on irrevocable stream", async () => {
+    const contract = new LiquiVestContract({
+      provider: {} as never,
+      network: "preprod",
+      wallet: {} as never,
+      settings: {
+        policyId: "11".repeat(28),
+        tokenName: "73657474696e6773",
+        address: "addr_test1...",
+      },
+    });
+    const dummyUtxo = {
+      input: { txHash: "bb".repeat(32), outputIndex: 0 },
+      output: {
+        address: contract.getStreamAddress("22".repeat(28)),
+        amount: [{ unit: "lovelace", quantity: "100000000" }],
+        plutusData: "",
+      },
+    } as any;
+    const revocableDatum: StreamDatum = {
+      schedule: {
+        beneficiary: { kind: "key", hash: "11".repeat(28) },
+        locker: { kind: "key", hash: "22".repeat(28) },
+        vesting: [{ policyId: "", assetName: "", total: 100_000_000n }],
+        startTime: 1000,
+        endTime: 2000,
+        recoveryTime: 3000,
+      },
+      revocable: true,
+      buyoutAsk: null,
+      buyoutDeadline: null,
+    };
+
+    let capturedParts: any[] = [];
+    const lockerAddr = (contract as any).addressForCredential({ kind: "key", hash: "22".repeat(28) });
+    (contract as any).decodeStreamUtxo = () => ({
+      utxo: dummyUtxo,
+      datum: revocableDatum,
+      lovelace: 100_000_000n,
+    });
+    const realBuilder = contract.builder;
+    (realBuilder as any).readPayer = async () => ({ changeAddress: lockerAddr });
+    (realBuilder as any).build = async (parts: any[]) => {
+      capturedParts = parts;
+      return { unsignedTx: "mock-rev-split" };
+    };
+
+    await contract.splitStream({ streamUtxo: dummyUtxo, splitBps: 2500 });
+    const guards = capturedParts.filter((p) => p.kind === "guard");
+    expect(guards).toHaveLength(1);
+    expect(JSON.stringify(guards[0])).toContain("22".repeat(28));
+
+    (contract as any).decodeStreamUtxo = () => ({
+      utxo: dummyUtxo,
+      datum: { ...revocableDatum, revocable: false },
+      lovelace: 100_000_000n,
+    });
+    await expect(
+      contract.splitStream({ streamUtxo: dummyUtxo, splitBps: 2500, signerRole: "locker" }),
+    ).rejects.toThrow(/Only the beneficiary can split an irrevocable stream/);
+  });
+
+  it("builds mutualEarlySettle closing the stream UTxO with dual guards and 30 bps fee", async () => {
+    expect(streamRedeemer.mutualEarlySettle(9_500_000_000n)).toEqual({
+      alternative: 11,
+      fields: [9_500_000_000n],
+    });
+
+    const contract = new LiquiVestContract({
+      provider: {} as never,
+      network: "preprod",
+      wallet: {} as never,
+      settings: {
+        policyId: "11".repeat(28),
+        tokenName: "73657474696e6773",
+        address: "addr_test1...",
+      },
+    });
+    const dummyUtxo = {
+      input: { txHash: "cc".repeat(32), outputIndex: 0 },
+      output: {
+        address: contract.getStreamAddress("55".repeat(28)),
+        amount: [{ unit: "lovelace", quantity: "1000000000" }],
+        plutusData: "",
+      },
+    } as any;
+    const datum: StreamDatum = {
+      schedule: {
+        beneficiary: { kind: "key", hash: "11".repeat(28) },
+        locker: { kind: "key", hash: "22".repeat(28) },
+        vesting: [{ policyId: "", assetName: "", total: 1_000_000_000n }],
+        startTime: 1000,
+        endTime: 10_000,
+        recoveryTime: 20_000,
+      },
+      revocable: false,
+      buyoutAsk: null,
+      buyoutDeadline: null,
+    };
+
+    let capturedParts: any[] = [];
+    (contract as any).decodeStreamUtxo = () => ({ utxo: dummyUtxo, datum, lovelace: 1_000_000_000n });
+    (contract as any).fetchSettingsRef = async () => ({
+      utxo: {
+        input: { txHash: "dd".repeat(32), outputIndex: 0 },
+        output: {
+          address: contract.getStreamAddress(),
+          amount: [{ unit: "lovelace", quantity: "2000000" }],
+        },
+      },
+      params: { paused: false, buyoutFeeBps: 30, feeCollector: "33".repeat(28), maxValidityMs: 600_000 },
+    });
+    (contract.builder as any).build = async (parts: any[]) => {
+      capturedParts = parts;
+      return { unsignedTx: "mock-mutual-settle" };
+    };
+
+    await contract.mutualEarlySettle({
+      streamUtxo: dummyUtxo,
+      settleLovelace: 950_000_000n,
+      nowMs: 2_000,
+    });
+
+    const outputs = capturedParts.filter((p) => p.kind === "output");
+    // Only 2 payout outputs (beneficiary net + protocol fee); NO continuing stream UTxO!
+    expect(outputs).toHaveLength(2);
+    expect(outputs[0].output.amount.coin).toBe("947150000"); // 950 ADA - 2.85 ADA (30 bps)
+    expect(outputs[1].output.amount.coin).toBe("2850000");
+  });
 });

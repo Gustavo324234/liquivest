@@ -259,6 +259,7 @@ export const streamRedeemer = {
   acceptOffer: (priceLovelace: bigint, buyer: Credential): Data =>
     mConStr(9, [priceLovelace, credentialToData(buyer)]),
   splitStream: (splitBps: number): Data => mConStr(10, [splitBps]),
+  mutualEarlySettle: (settleLovelace: bigint): Data => mConStr(11, [settleLovelace]),
 };
 
 function keyCredentialFromAddress(address: string): Credential {
@@ -969,12 +970,16 @@ export class LiquiVestContract {
     askLovelace: bigint;
     /** Optional POSIX ms offer expiry. */
     deadline?: number;
+    nowMs?: number;
   }): Promise<BuiltTx> {
     const { datum } = this.decodeStreamUtxo(params.streamUtxo);
     if (datum.schedule.beneficiary.kind !== "key") {
       throw new Error("Beneficiary must be a verification key");
     }
     const settingsRef = await this.fetchSettingsRef();
+    const now = params.nowMs ?? (await chainTime(this.provider));
+    const from = slotStart(this.builder, now);
+    const until = from + 180_000;
     const nextDatum: StreamDatum = {
       ...datum,
       buyoutAsk: params.askLovelace,
@@ -988,6 +993,7 @@ export class LiquiVestContract {
         redeemer: { data: streamRedeemer.listForBuyout(params.askLovelace, params.deadline ?? null) },
       }),
       guard.pubKey({ keyHash: datum.schedule.beneficiary.hash }),
+      validity({ from, until }),
       output({
         address: params.streamUtxo.output.address,
         value: params.streamUtxo.output.amount,
@@ -1111,6 +1117,7 @@ export class LiquiVestContract {
     /** Defaults to the protocol fee collector from settings. */
     feeCollectorAddress?: string;
     newBeneficiaryCredential?: Credential;
+    nowMs?: number;
   }): Promise<BuiltTx> {
     const { datum } = this.decodeStreamUtxo(params.streamUtxo);
     if (datum.buyoutAsk === null) {
@@ -1140,6 +1147,16 @@ export class LiquiVestContract {
       buyoutDeadline: null,
     };
 
+    const now = params.nowMs ?? (await chainTime(this.provider));
+    const from = slotStart(this.builder, now);
+    const until =
+      datum.buyoutDeadline !== null
+        ? Math.min(from + 120_000, datum.buyoutDeadline)
+        : from + 180_000;
+    if (until <= from) {
+      throw new Error("Buyout offer has expired");
+    }
+
     const parts: PartEntry[] = [
       referenceInput({ utxo: settingsRef.utxo }),
       spend.plutus({
@@ -1147,6 +1164,7 @@ export class LiquiVestContract {
         script: { code: this.streamScript, version: "V3" },
         redeemer: { data: streamRedeemer.buyoutStream(newBeneficiary) },
       }),
+      validity({ from, until }),
       output({
         address: sellerAddress,
         value: [{ unit: "lovelace", quantity: sellerNet.toString() }],
@@ -1158,16 +1176,6 @@ export class LiquiVestContract {
         datum: { type: "inline", data: streamDatumToData(nextDatum) },
       }),
     ];
-
-    if (datum.buyoutDeadline !== null) {
-      const now = await chainTime(this.provider);
-      const from = slotStart(this.builder, now);
-      const until = Math.min(from + 120_000, datum.buyoutDeadline);
-      if (until <= from) {
-        throw new Error("Buyout offer has expired");
-      }
-      parts.push(validity({ from, until }));
-    }
 
     if (fee > 0n) {
       parts.push(
@@ -1192,8 +1200,9 @@ export class LiquiVestContract {
     buyerKeyHash: string;
     /** Defaults to on-chain settings buyoutFeeBps. */
     buyoutFeeBps?: number;
+    nowMs?: number;
   }): Promise<BuiltTx> {
-    const { datum, lovelace } = this.decodeStreamUtxo(params.streamUtxo);
+    const { datum } = this.decodeStreamUtxo(params.streamUtxo);
     if (datum.revocable) {
       throw new Error("Only irrevocable streams can be sold");
     }
@@ -1209,6 +1218,9 @@ export class LiquiVestContract {
         `buyoutFeeBps must match on-chain settings (${settingsRef.params.buyoutFeeBps})`,
       );
     }
+    const now = params.nowMs ?? (await chainTime(this.provider));
+    const from = slotStart(this.builder, now);
+    const until = from + 180_000;
     const sellerAddress = this.resolveSellerAddress(datum, params.sellerAddress);
     const feeCollector = await this.resolveFeeCollectorAddress(params.feeCollectorAddress);
     const { fee, sellerNet } = computeBuyoutSplit(
@@ -1238,6 +1250,7 @@ export class LiquiVestContract {
       }),
       guard.pubKey({ keyHash: datum.schedule.beneficiary.hash }),
       guard.pubKey({ keyHash: params.buyerKeyHash }),
+      validity({ from, until }),
       output({
         address: params.streamUtxo.output.address,
         value: params.streamUtxo.output.amount,
@@ -1266,24 +1279,57 @@ export class LiquiVestContract {
   /**
    * Splits an active, unlisted stream into two independent parallel eUTxO child streams.
    * splitBps must be an integer between 1000 (10%) and 9000 (90%).
+   * On revocable streams, either locker (Treasury milestone tranching) or beneficiary may split;
+   * on irrevocable streams, only beneficiary may split.
    */
   async splitStream(params: {
     streamUtxo: UTxO;
     splitBps: number;
+    signerRole?: "locker" | "beneficiary";
   }): Promise<BuiltTx> {
     if (!Number.isInteger(params.splitBps) || params.splitBps < 1000 || params.splitBps > 9000) {
       throw new Error("splitBps must be an integer between 1000 (10%) and 9000 (90%)");
     }
     const { datum } = this.decodeStreamUtxo(params.streamUtxo);
-    if (datum.revocable) {
-      throw new Error("Cannot split a revocable stream");
-    }
     if (datum.buyoutAsk !== null) {
       throw new Error("Cannot split a stream while it is listed for buyout");
     }
-    if (datum.schedule.beneficiary.kind !== "key") {
-      throw new Error("Beneficiary must be a verification key");
+
+    let signerKeyHash: string;
+    if (!datum.revocable) {
+      if (params.signerRole === "locker") {
+        throw new Error("Only the beneficiary can split an irrevocable stream");
+      }
+      if (datum.schedule.beneficiary.kind !== "key") {
+        throw new Error("Beneficiary must be a verification key");
+      }
+      signerKeyHash = datum.schedule.beneficiary.hash;
+    } else if (params.signerRole === "locker") {
+      if (datum.schedule.locker.kind !== "key") {
+        throw new Error("Locker must be a verification key");
+      }
+      signerKeyHash = datum.schedule.locker.hash;
+    } else if (params.signerRole === "beneficiary") {
+      if (datum.schedule.beneficiary.kind !== "key") {
+        throw new Error("Beneficiary must be a verification key");
+      }
+      signerKeyHash = datum.schedule.beneficiary.hash;
+    } else {
+      const { changeAddress } = await this.builder.readPayer(this.wallet);
+      const caller = keyCredentialFromAddress(changeAddress);
+      if (
+        caller.kind === "key" &&
+        datum.schedule.locker.kind === "key" &&
+        caller.hash === datum.schedule.locker.hash
+      ) {
+        signerKeyHash = datum.schedule.locker.hash;
+      } else if (datum.schedule.beneficiary.kind === "key") {
+        signerKeyHash = datum.schedule.beneficiary.hash;
+      } else {
+        throw new Error("Authorized signer must hold a verification key");
+      }
     }
+
     const bps = BigInt(params.splitBps);
     const vestingA = datum.schedule.vesting.map((a) => ({
       ...a,
@@ -1317,8 +1363,6 @@ export class LiquiVestContract {
       const minA = (inQty * bps) / 10_000n;
       const minB = inQty - minA;
       if (asset.unit === "lovelace") {
-        // Add +1n lovelace buffer per child to absorb floor truncation from prior partial claims,
-        // and enforce >= 2 ADA min-UTxO so Cardano ledger accepts both outputs.
         const outA = minA + 1n > 2_000_000n ? minA + 1n : 2_000_000n;
         const outB = minB + 1n > 2_000_000n ? minB + 1n : 2_000_000n;
         valueA.push({ unit: "lovelace", quantity: outA.toString() });
@@ -1335,7 +1379,7 @@ export class LiquiVestContract {
         script: { code: this.streamScript, version: "V3" },
         redeemer: { data: streamRedeemer.splitStream(params.splitBps) },
       }),
-      guard.pubKey({ keyHash: datum.schedule.beneficiary.hash }),
+      guard.pubKey({ keyHash: signerKeyHash }),
       output({
         address: params.streamUtxo.output.address,
         value: valueA,
@@ -1347,6 +1391,82 @@ export class LiquiVestContract {
         datum: { type: "inline", data: streamDatumToData(datumB) },
       }),
     ];
+
+    return this.builder.build(parts, { payer: this.wallet });
+  }
+
+  /**
+   * True Dynamic Discounting (`MutualEarlySettle`): dual-signed atomic early
+   * settlement between Treasury (`locker`) and Holder (`beneficiary`) on an
+   * irrevocable stream. Consumes and closes the stream UTxO directly (zero double
+   * capital), pays beneficiary `settleLovelace - fee`, pays protocol `fee`
+   * (`30 bps` / `1.5 ADA` floor), and returns the discount savings immediately
+   * to the payer/treasury wallet.
+   */
+  async mutualEarlySettle(params: {
+    streamUtxo: UTxO;
+    settleLovelace: bigint;
+    sellerAddress?: string;
+    feeCollectorAddress?: string;
+    nowMs?: number;
+  }): Promise<BuiltTx> {
+    const { datum } = this.decodeStreamUtxo(params.streamUtxo);
+    if (datum.revocable) {
+      throw new Error("Stream is revocable; use Revoke (Fair Clawback) or ConfirmStream first");
+    }
+    if (datum.schedule.locker.kind !== "key" || datum.schedule.beneficiary.kind !== "key") {
+      throw new Error("Both locker and beneficiary must be verification keys for direct mutual settlement");
+    }
+    if (datum.schedule.locker.hash === datum.schedule.beneficiary.hash) {
+      throw new Error("Locker and beneficiary must be distinct credentials");
+    }
+    if (params.settleLovelace < MIN_BUYOUT_ASK_LOVELACE) {
+      throw new Error(`settleLovelace must be at least ${MIN_BUYOUT_ASK_LOVELACE.toString()} lovelace (5 ADA)`);
+    }
+
+    const settingsRef = await this.fetchSettingsRef();
+    const now = params.nowMs ?? (await chainTime(this.provider));
+    const from = slotStart(this.builder, now);
+    const until = from + 180_000;
+
+    const sellerAddress = this.resolveSellerAddress(datum, params.sellerAddress);
+    const feeCollector = await this.resolveFeeCollectorAddress(params.feeCollectorAddress);
+    const { fee, sellerNet } = computeBuyoutSplit(
+      params.settleLovelace,
+      settingsRef.params.buyoutFeeBps,
+    );
+
+    const ownRefData = mOutputReference(
+      params.streamUtxo.input.txHash,
+      params.streamUtxo.input.outputIndex,
+    );
+
+    const parts: PartEntry[] = [
+      referenceInput({ utxo: settingsRef.utxo }),
+      spend.plutus({
+        utxo: params.streamUtxo,
+        script: { code: this.streamScript, version: "V3" },
+        redeemer: { data: streamRedeemer.mutualEarlySettle(params.settleLovelace) },
+      }),
+      guard.pubKey({ keyHash: datum.schedule.locker.hash }),
+      guard.pubKey({ keyHash: datum.schedule.beneficiary.hash }),
+      validity({ from, until }),
+      output({
+        address: sellerAddress,
+        value: [{ unit: "lovelace", quantity: sellerNet.toString() }],
+        datum: { type: "inline", data: ownRefData },
+      }),
+    ];
+
+    if (fee > 0n) {
+      parts.push(
+        output({
+          address: feeCollector.address,
+          value: [{ unit: "lovelace", quantity: fee.toString() }],
+          datum: { type: "inline", data: ownRefData },
+        }),
+      );
+    }
 
     return this.builder.build(parts, { payer: this.wallet });
   }

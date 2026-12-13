@@ -78,6 +78,35 @@ export function streamNativeAssets(stream: DecodedStream): Array<{
     });
 }
 
+export function isStreamFullySolvent(stream: DecodedStream, nowMs = Date.now()): boolean {
+  const { schedule, buyoutAsk } = stream.datum;
+  if (schedule.vesting.length === 0 || schedule.startTime >= schedule.endTime) {
+    return false;
+  }
+  for (const asset of schedule.vesting) {
+    const isAda = asset.policyId === "" && asset.assetName === "";
+    const inUtxo = isAda
+      ? stream.lovelace
+      : BigInt(
+          stream.utxo.output.amount.find(
+            (a) => a.unit === `${asset.policyId}${asset.assetName}`,
+          )?.quantity ?? "0",
+        );
+    const vested = vestedQuantity(asset.total, schedule.startTime, schedule.endTime, nowMs);
+    if (inUtxo < asset.total - vested) {
+      return false;
+    }
+  }
+  const isPureAda =
+    schedule.vesting.length === 1 &&
+    schedule.vesting[0].policyId === "" &&
+    schedule.vesting[0].assetName === "";
+  if (isPureAda && buyoutAsk !== null && buyoutAsk > stream.lovelace) {
+    return false;
+  }
+  return true;
+}
+
 export function calcImpliedYield(params: {
   remainingLovelace: bigint;
   askLovelace: bigint;
@@ -88,6 +117,7 @@ export function calcImpliedYield(params: {
   netProfitLovelace: bigint;
   roiPct: number;
   impliedAprPct: number;
+  netSpreadAprPct: number;
   daysRemaining: number;
 } {
   const now = params.nowMs ?? Date.now();
@@ -100,11 +130,13 @@ export function calcImpliedYield(params: {
   const roi = ask > 0 ? (remaining - ask) / ask : 0;
   const roiPct = roi * 100;
   const impliedAprPct = Math.min(9999, Math.max(-99, roi * (365 / daysRemaining) * 100));
+  const netSpreadAprPct = Math.max(-99, impliedAprPct - 3.0);
   return {
     discountPct,
     netProfitLovelace,
     roiPct,
     impliedAprPct,
+    netSpreadAprPct,
     daysRemaining,
   };
 }

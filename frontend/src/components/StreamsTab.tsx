@@ -21,7 +21,7 @@ import {
 
 type StreamFilter = "all" | "beneficiary" | "payer";
 type ActiveDrawer =
-  | { key: string; mode: "split" | "list" | "revoke" | "topup" | "transfer" }
+  | { key: string; mode: "split" | "list" | "revoke" | "topup" | "transfer" | "settle" }
   | null;
 
 type Props = {
@@ -63,6 +63,7 @@ export function StreamsTab({
   const [deadlineHrs, setDeadlineHrs] = useState("48");
   const [topupAda, setTopupAda] = useState("10");
   const [transferAddr, setTransferAddr] = useState("");
+  const [settleAda, setSettleAda] = useState("10");
 
   const filtered = streams.filter((s) => {
     if (filter === "beneficiary") return pkh && s.datum.schedule.beneficiary.hash === pkh;
@@ -86,7 +87,7 @@ export function StreamsTab({
 
   function openDrawer(
     key: string,
-    mode: "split" | "list" | "revoke" | "topup" | "transfer",
+    mode: "split" | "list" | "revoke" | "topup" | "transfer" | "settle",
     stream: DecodedStream,
   ) {
     if (drawer?.key === key && drawer.mode === mode) {
@@ -97,6 +98,9 @@ export function StreamsTab({
       const remAda = Number(stream.lovelace) / 1_000_000;
       setAskAda(Math.max(5, Number((remAda * 0.88).toFixed(2))).toString());
       setDeadlineHrs("48");
+    } else if (mode === "settle") {
+      const remAda = Number(stream.lovelace) / 1_000_000;
+      setSettleAda(Math.max(5, Number((remAda * 0.94).toFixed(2))).toString());
     } else if (mode === "split") {
       setSplitPct(25);
     } else if (mode === "topup") {
@@ -313,7 +317,7 @@ export function StreamsTab({
                       {tr(`Claim ${fmtAda(claimable)} ADA`, `Cobrar ${fmtAda(claimable)} ADA`)}
                     </button>
 
-                    {!s.datum.revocable && s.datum.buyoutAsk === null && (
+                    {s.datum.buyoutAsk === null && (
                       <button
                         className="lv-btn lv-btn-secondary"
                         disabled={busy || !contract}
@@ -362,6 +366,15 @@ export function StreamsTab({
 
                 {isLocker && (
                   <>
+                    {s.datum.revocable && s.datum.buyoutAsk === null && !isBeneficiary && (
+                      <button
+                        className="lv-btn lv-btn-secondary"
+                        disabled={busy || !contract}
+                        onClick={() => openDrawer(key, "split", s)}
+                      >
+                        {tr("Split Milestone", "Dividir Hito")}
+                      </button>
+                    )}
                     {s.datum.revocable && (
                       <button
                         className="lv-btn lv-btn-secondary"
@@ -374,6 +387,15 @@ export function StreamsTab({
                         }
                       >
                         {tr("Confirm Irrevocable", "Confirmar Irrevocable")}
+                      </button>
+                    )}
+                    {!s.datum.revocable && nowMs < s.datum.schedule.endTime && (
+                      <button
+                        className="lv-btn lv-btn-secondary"
+                        disabled={busy || !contract}
+                        onClick={() => openDrawer(key, "settle", s)}
+                      >
+                        {tr("Dynamic Discount (Early Settle)", "Descuento Dinámico (Liquidar)")}
                       </button>
                     )}
                     {s.datum.revocable && (
@@ -656,6 +678,74 @@ export function StreamsTab({
                   </div>
                 </div>
               )}
+
+              {/* Inline MutualEarlySettle (Dynamic Discounting) Drawer */}
+              {activeMode === "settle" && contract && (() => {
+                const settleLov = BigInt(Math.round((Number(settleAda) || 0) * 1_000_000));
+                const validSettle = settleLov >= 5_000_000n && settleLov <= s.lovelace;
+                const split = validSettle ? computeBuyoutSplit(settleLov, buyoutFeeBps) : null;
+                const daoSavings = s.lovelace > settleLov ? s.lovelace - settleLov : 0n;
+                return (
+                  <div className="lv-inline-drawer">
+                    <strong style={{ display: "block", marginBottom: 6 }}>
+                      {tr(
+                        "Dynamic Discounting — MutualEarlySettle (Zero Double Capital)",
+                        "Descuento Dinámico — MutualEarlySettle (Cero Doble Capital)",
+                      )}
+                    </strong>
+                    <p style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 0, marginBottom: 10 }}>
+                      {tr(
+                        "Dual-signed by Treasury + Beneficiary: closes this locked UTxO directly, pays Beneficiary instant cash, collects 0.30% protocol fee, and releases the discount savings back to Treasury immediately.",
+                        "Firma dual Tesorería + Beneficiario: cierra este mismo UTxO bloqueado, paga efectivo inmediato al Beneficiario, cobra 0.30% de fee y libera el ahorro directo a la Tesorería sin capital extra.",
+                      )}
+                    </p>
+                    <label className="lv-label">{tr("Early Settlement Amount (ADA, min 5)", "Monto de Liquidación Anticipada (ADA, mín 5)")}</label>
+                    <input
+                      className="lv-input mono"
+                      type="number"
+                      min="5"
+                      step="0.5"
+                      value={settleAda}
+                      onChange={(e) => setSettleAda(e.target.value)}
+                    />
+                    {split && (
+                      <div className="lv-grid-3" style={{ marginTop: 12 }}>
+                        <div>
+                          <div style={{ fontSize: 11, color: "var(--text-muted)" }}>{tr("Beneficiary Net Cash", "Neto Beneficiario Hoy")}</div>
+                          <div className="mono" style={{ fontWeight: 700, color: "#34d399" }}>{fmtAda(split.sellerNet)} ADA</div>
+                        </div>
+                        <div>
+                          <div style={{ fontSize: 11, color: "var(--text-muted)" }}>{tr("Treasury Savings Unlocked", "Ahorro Tesorería Liberado")}</div>
+                          <div className="mono" style={{ fontWeight: 700, color: "#38bdf8" }}>+{fmtAda(daoSavings)} ADA</div>
+                        </div>
+                        <div>
+                          <div style={{ fontSize: 11, color: "var(--text-muted)" }}>{tr("Protocol Fee (0.30%)", "Comisión Protocolo (0.30%)")}</div>
+                          <div className="mono" style={{ fontWeight: 700 }}>{fmtAda(split.fee)} ADA</div>
+                        </div>
+                      </div>
+                    )}
+                    <div style={{ display: "flex", gap: 8, marginTop: 12 }}>
+                      <button
+                        className="lv-btn lv-btn-primary"
+                        disabled={busy || !validSettle}
+                        onClick={() =>
+                          onExecuteTx(tr("Mutual Early Settle", "Liquidación Anticipada Mutua"), () =>
+                            contract.mutualEarlySettle({
+                              streamUtxo: s.utxo,
+                              settleLovelace: settleLov,
+                            }),
+                          )
+                        }
+                      >
+                        {tr("Build Dual-Signed Settlement Tx", "Construir Tx de Liquidación Dual")}
+                      </button>
+                      <button className="lv-btn lv-btn-secondary" onClick={() => setDrawer(null)}>
+                        {tr("Close", "Cerrar")}
+                      </button>
+                    </div>
+                  </div>
+                );
+              })()}
             </div>
           );
         })

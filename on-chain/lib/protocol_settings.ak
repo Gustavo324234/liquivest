@@ -11,6 +11,8 @@ pub const max_fee_bps: Int = 500
 
 pub const min_fee_utxo_lovelace: Int = 1_500_000
 
+pub const min_validity_window_ms: Int = 60_000
+
 pub type LiquiVestParams {
   pause_protocol: Bool,
   buyout_fee_bps: Int,
@@ -37,7 +39,7 @@ pub fn read(
   let p = wrapped.params
   expect p.buyout_fee_bps >= 0 && p.buyout_fee_bps <= max_fee_bps
   expect bytearray.length(p.fee_collector) == 28
-  expect p.max_validity_ms > 0
+  expect p.max_validity_ms >= min_validity_window_ms
   p
 }
 
@@ -96,6 +98,20 @@ test fail_read_excessive_fee_bps() fail {
         buyout_fee_bps: 501,
         fee_collector: test_collector,
         max_validity_ms: 600_000,
+      },
+    )
+  expect _p = read(tx, test_policy, test_token)
+  True
+}
+
+test fail_read_sub_minute_max_validity_ms() fail {
+  let tx =
+    mk_settings_tx(
+      LiquiVestParams {
+        pause_protocol: False,
+        buyout_fee_bps: 30,
+        fee_collector: test_collector,
+        max_validity_ms: 59_999,
       },
     )
   expect _p = read(tx, test_policy, test_token)

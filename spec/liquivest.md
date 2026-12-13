@@ -42,11 +42,13 @@ Wrapped in `ProtocolSettings { params: LiquiVestParams }`:
 
 10. **`AcceptOffer { price_lovelace, buyer }`**: Beneficiary accepts an on-chain buyout offer on an irrevocable stream. **Blocked if `pause_protocol == True`.** Requires beneficiary authorization, `price_lovelace >= 5_000_000`, `fee` / `seller_net` payouts tagged with `InlineDatum(own_ref)`, and a continuing output to `buyer` preserving address, `StakeCredential`, value, `revocable = False`, and `buyout_ask = None`.
 
-11. **`SplitStream { split_bps }`**: Beneficiary splits an unlisted irrevocable stream (`revocable == False`, `buyout_ask == None`) into two independent parallel eUTxO child streams (`split_bps` in `[1_000, 9_000]`, i.e., `10%–90%`). Requires beneficiary authorization, a single script input (`own_ref`), and exactly two script outputs `[out_a, out_b]` preserving `own_input.address` (including `StakeCredential`) and `reference_script == None`. Each `VestedAsset.total` is partitioned deterministically (`total_a + total_b == total`), and all locked assets are divided proportionally with `>= 1_500_000` lovelace min-UTxO per child and no token spam. **Never blocked by `pause_protocol`.**
+11. **`SplitStream { split_bps }`**: On revocable streams, either `locker` (milestone tranching) or `beneficiary` may split; on irrevocable streams, only `beneficiary` may split (`buyout_ask == None`, `split_bps` in `[1_000, 9_000]`, i.e., `10%–90%`). Requires a single script input (`own_ref`) and exactly two script outputs `[out_a, out_b]` preserving `own_input.address` (including `StakeCredential`), `revocable`, and `reference_script == None`. Each `VestedAsset.total` is partitioned deterministically (`total_a + total_b == total`), and all locked assets are divided proportionally with `>= 1_500_000` lovelace min-UTxO per child and no token spam. **Never blocked by `pause_protocol`.**
+
+12. **`MutualEarlySettle { settle_lovelace }`**: Dual-signed (`locker` + `beneficiary`) early settlement on an irrevocable stream (`revocable == False`, `locker != beneficiary`). **Blocked if `pause_protocol == True`.** Enforces unvested solvency and pure-ADA fair-value ceiling, closes the locked stream UTxO directly (zero double capital), pays `beneficiary` `>= settle_lovelace - fee` and `fee_collector` `>= fee` (`30 bps` / `1.5 ADA` min-UTxO floor), both tagged with `InlineDatum(own_ref)`.
 
 ## Non-Custodial Pause Rule
 
-`pause_protocol == True` only blocks `ListForBuyout`, `BuyoutStream`, and `AcceptOffer`. Users can always `Claim`, `Cancel`, `Revoke`, `CancelBuyout`, `TransferBeneficiary`, and `SplitStream` without admin permission.
+`pause_protocol == True` only blocks `ListForBuyout`, `BuyoutStream`, `AcceptOffer`, and `MutualEarlySettle`. Users can always `Claim`, `Cancel`, `Revoke`, `CancelBuyout`, `TransferBeneficiary`, and `SplitStream` without admin permission.
 
 ## Security Invariants
 

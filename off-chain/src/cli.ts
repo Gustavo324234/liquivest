@@ -227,8 +227,8 @@ async function main(): Promise<void> {
 
     if (flags["max-validity-ms"] !== undefined) {
       const ms = Number(flags["max-validity-ms"]);
-      if (!Number.isInteger(ms) || ms <= 0) {
-        throw new Error("--max-validity-ms must be a positive integer");
+      if (!Number.isInteger(ms) || ms < 60_000) {
+        throw new Error("--max-validity-ms must be an integer >= 60000 (1 minute floor)");
       }
       next.maxValidityMs = ms;
     }
@@ -477,6 +477,38 @@ async function main(): Promise<void> {
     });
     const outTx = await (await built.sign()).submit();
     console.log(`Accepted offer: ${outTx.txHash}`);
+    await waitForTx(provider, outTx.txHash);
+    return;
+  }
+
+  if (cmd === "split") {
+    const [txHash, splitBpsStr, stakeHash] = args;
+    if (!txHash || !splitBpsStr) {
+      throw new Error("Usage: split <txHash> <splitBps> [stakeHash]");
+    }
+    const s = await findStreamUtxoByTxHash(contract, txHash, stakeHash);
+    const built = await contract.splitStream({
+      streamUtxo: s.utxo,
+      splitBps: Number(splitBpsStr),
+    });
+    const outTx = await (await built.sign()).submit();
+    console.log(`Split stream: ${outTx.txHash}`);
+    await waitForTx(provider, outTx.txHash);
+    return;
+  }
+
+  if (cmd === "mutual-settle") {
+    const [txHash, settleLovelace, stakeHash] = args;
+    if (!txHash || !settleLovelace) {
+      throw new Error("Usage: mutual-settle <txHash> <settleLovelace> [stakeHash]");
+    }
+    const s = await findStreamUtxoByTxHash(contract, txHash, stakeHash);
+    const built = await contract.mutualEarlySettle({
+      streamUtxo: s.utxo,
+      settleLovelace: BigInt(settleLovelace),
+    });
+    const outTx = await (await built.sign()).submit();
+    console.log(`Mutually settled stream early: ${outTx.txHash}`);
     await waitForTx(provider, outTx.txHash);
     return;
   }
