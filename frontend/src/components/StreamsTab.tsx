@@ -313,7 +313,7 @@ export function StreamsTab({
                       {tr(`Claim ${fmtAda(claimable)} ADA`, `Cobrar ${fmtAda(claimable)} ADA`)}
                     </button>
 
-                    {s.datum.buyoutAsk === null && (
+                    {!s.datum.revocable && s.datum.buyoutAsk === null && (
                       <button
                         className="lv-btn lv-btn-secondary"
                         disabled={busy || !contract}
@@ -348,7 +348,7 @@ export function StreamsTab({
                       </button>
                     )}
 
-                    {s.datum.buyoutAsk === null && (
+                    {!s.datum.revocable && s.datum.buyoutAsk === null && (
                       <button
                         className="lv-btn lv-btn-secondary"
                         disabled={busy || !contract}

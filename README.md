@@ -46,7 +46,7 @@ DAOs, Catalyst-funded teams, and Web3 treasuries face three structural trade-off
 - **Transactional Take-Rate:** `0 ADA` for core treasury streaming (`Create`, `Claim`, `Revoke`, `ConfirmStream`, `SplitStream`). Secondary-market settlements (`BuyoutStream` and `AcceptOffer`) collect **`0.30%` (`30 bps`)** enforced on-chain via `Settings` (capped at `<= 500 bps`), subject to Cardano's `1.5 ADA` min-UTxO floor for small asks (`< 500 ADA`).
 - **B2B Treasury Sustainability:** Because preserving native staking on a `1,000,000 ADA` linear grant program saves tens of thousands of ADA in yield, LiquiVest pairs its low `0.30%` factoring rate with a B2B treasury layer (batch payroll, `Smart Wallet` spending policies, accounting exports, and corporate dynamic discounting).
 - **Non-Custodial Security Guarantee:** Principal funds are strictly non-custodial. The emergency `pause_protocol` switch in `Settings` can only pause new secondary-market operations (`ListForBuyout`, `BuyoutStream`, `AcceptOffer`); it can **never** block `Claim`, `Cancel`, `Revoke`, `CancelBuyout`, `TransferBeneficiary`, or `SplitStream`.
-- **Current Status (`Mainnet-shaped`, audit pending):** Core Plutus V3 validators, **55 Aiken unit/negative checks**, **11 off-chain unit tests**, MeshJS SDK, and `Preprod` CIP-30 dApp are live and verified end-to-end.
+- **Current Status (`Mainnet-shaped`, audit pending):** Core Plutus V3 validators, **69 Aiken unit/negative checks**, **11 off-chain unit tests**, MeshJS SDK, and `Preprod` CIP-30 dApp are live and verified end-to-end.
 - **Post-Hackathon Mainnet Roadmap:**
   1. Deploy a global **Kupo indexer** by script payment credential so buyers can browse all active listings across distinct treasury stake credentials without manual stake-hash entry.
   2. Add **stablecoin-denominated buyout asks** (`USDM` / `USDA`) alongside ADA to remove FX exposure on non-ADA streams.
@@ -60,7 +60,7 @@ DAOs, Catalyst-funded teams, and Web3 treasuries face three structural trade-off
 Treasury / Payer
    │  CreateStream (inline StreamDatum + preserved StakeCredential)
    ▼
-LiquiVest Plutus V3 Validator (ad2431c1...a271c6) ◀── CIP-31 Ref Input: ProtocolSettings (b34eb433...)
+LiquiVest Plutus V3 Validator (84aeb8d4...085243) ◀── CIP-31 Ref Input: ProtocolSettings (b34eb433...)
    ├──▶ Claim (partial or 100% final drain; non-custodial even when paused)
    ├──▶ Revoke (fair clawback via finite upper_bound; vested→beneficiary, unvested→payer)
    ├──▶ SplitStream (parallel eUTxO splitting preserving schedule & stake credential)
@@ -78,27 +78,27 @@ LiquiVest Plutus V3 Validator (ad2431c1...a271c6) ◀── CIP-31 Ref Input: Pr
 | `Settings` Policy ID | `b34eb433a3fb805468e8e8e8edf8406a9800ccf8c5d3ff865616eb53` |
 | `Settings` Script Address | `addr_test1wze5adpn50acq4rgar5w3m0cgp4fsqxvlrza8lux2ctwk5cwucdku` |
 | `Settings` Init Tx | `b5a2524aabaabc9af41dffc5a525d6fa56a14fea14606f623fe4f441d63fce17` |
-| `LiquiVest` Stream Script Hash (`HEAD`) | `ad2431c1adb1e8d0a1acfb225039ba485896af07f08153ecd4a271c6` |
-| `LiquiVest` Script Address (Preprod Treasury) | `addr_test1zzkjgvwp4kc7359p4najy5pehfy93940qlcgz5lv6j38r3nd72uyxgprjgc343xxzvvu50e36l7cehj0yh2jkgymyytqjucd93` |
-| `LiquiVest` Script Address (Enterprise) | `addr_test1wzkjgvwp4kc7359p4najy5pehfy93940qlcgz5lv6j38r3srmhx0q` |
+| `LiquiVest` Stream Script Hash (`HEAD`) | `84aeb8d4a92b391c320d9e4ab4759a59df0c8a7894140742a1085243` |
+| `LiquiVest` Script Address (Preprod Treasury) | `addr_test1zzz2awx54y4nj8pjpk0y4dr4nfva7ry20z2pgp6z5yy9ysmd72uyxgprjgc343xxzvvu50e36l7cehj0yh2jkgymyytqdt0tz3` |
+| `LiquiVest` Script Address (Enterprise) | `addr_test1wzz2awx54y4nj8pjpk0y4dr4nfva7ry20z2pgp6z5yy9ysckghffs` |
 | `Smart Wallet` Script Hash | *Derived per treasury `seedUtxo` + `Settings`* |
 | Landing & Financial Simulator | [https://liquivest.orioncrea.com](https://liquivest.orioncrea.com) |
 | Hosted `Preprod` dApp (CIP-30) | [https://liquivest.orioncrea.com/dapp/](https://liquivest.orioncrea.com/dapp/) |
 
-### Verified `Preprod` Transactions (Full End-to-End Lifecycle on `ad2431c1...`)
+### Verified `Preprod` Transactions (Full End-to-End Lifecycle on `84aeb8d4...`)
 
 Every step of the core **Create → Partial Claim → ListForBuyout → Atomic BuyoutStream → Final Claim** lifecycle is executed and verified on Cardano Preprod across two distinct wallets (Seller `addr_test1qqalpu...7wt965` and Buyer `addr_test1qqf2y3...hcsjel`):
 
 | Step | Operation | Transaction Hash (`preprod.cardanoscan.io`) |
 |---|---|---|
 | 0 | `Settings` Init (`30 bps` fee, `1.5 ADA` floor) | [`b5a2524a...63fce17`](https://preprod.cardanoscan.io/transaction/b5a2524aabaabc9af41dffc5a525d6fa56a14fea14606f623fe4f441d63fce17) |
-| 1 | `CreateStream` (25 ADA, 4m vesting, irrevocable, stake-preserved) | [`991801ff...6619769`](https://preprod.cardanoscan.io/transaction/991801ff308ef698c9482004351fc9dc9534a142acc3694182bdbd52e6619769) |
-| 2 | `Claim` (Partial claim of accrued vesting mid-stream) | [`434efe66...9d6c3c27`](https://preprod.cardanoscan.io/transaction/434efe669d6609076b677cb4e2a71694c4cdfdef3fbe9e25c3449a4f9d6c3c27) |
-| 3 | `ListForBuyout` (Seller lists remaining stream @ 10 ADA) | [`aa0aa346...6ba8c327`](https://preprod.cardanoscan.io/transaction/aa0aa34605dbdf3475af1943084999338416e718b60703a0be1cb5c56ba8c327) |
-| 4 | `BuyoutStream` (Distinct buyer atomically buys stream + pays protocol fee) | [`d24dfa6d...08466c2d`](https://preprod.cardanoscan.io/transaction/d24dfa6d9636b2d4ec851e3b37bf03838db9cdd0a325c0624237f15e08466c2d) |
-| 5 | `Final Claim` (New beneficiary drains 100% of matured stream) | [`83a38f73...25d440d88`](https://preprod.cardanoscan.io/transaction/83a38f736033b62c49117097c51a3b7d2a60088070b1d23d03dd0bc25d440d88) |
-| 6 | Live 30-day Orderbook Stream (`CreateStream` 25 ADA) | [`ea9d7021...6442f19e`](https://preprod.cardanoscan.io/transaction/ea9d7021401a5b486d5c3285cdf96b7d1b910c02a302919fdeacf34e6442f19e) |
-| 7 | Live 30-day Orderbook Listing (`ListForBuyout` @ 21.5 ADA, active on dApp) | [`c72386e0...5a208d9a`](https://preprod.cardanoscan.io/transaction/c72386e05d62ff6a63449237d7253ddf0daefa88213448378792e0df5a208d9a) |
+| 1 | `CreateStream` (25 ADA, 4m vesting, irrevocable, stake-preserved) | [`f94a7f99...0d1299c`](https://preprod.cardanoscan.io/transaction/f94a7f9963a0cd5181fff3641c927144e2556746cbc7b2d3139befed30d1299c) |
+| 2 | `Claim` (Partial claim of accrued vesting mid-stream) | [`f08c840d...c4b8cfe`](https://preprod.cardanoscan.io/transaction/f08c840dee4ba65ff789d7777b8e30f120c5834defcd30d097a05d98ec4b8cfe) |
+| 3 | `ListForBuyout` (Seller lists remaining stream @ 10 ADA) | [`658f4a1e...0d6717c`](https://preprod.cardanoscan.io/transaction/658f4a1edf41daa21c917b8999d61889e2419909ff5fca0c31de9318c0d6717c) |
+| 4 | `BuyoutStream` (Distinct buyer atomically buys stream @ 10 ADA; `1.5 ADA` min-UTxO fee floor applied, `0.30%` above `500 ADA`) | [`cc8b1777...a157281`](https://preprod.cardanoscan.io/transaction/cc8b1777135fa7d6456ce53a495a1d50503e250129e2096771911c1c4a157281) |
+| 5 | `Final Claim` (New beneficiary drains 100% of matured stream) | [`0f712986...812c233`](https://preprod.cardanoscan.io/transaction/0f71298637a0b8aa4d872cc88ad866ad0ea6bae766b1e314d16b8700b812c233) |
+| 6 | Live 30-day Orderbook Stream (`CreateStream` 25 ADA) | [`8b5d6ec5...5eaba25`](https://preprod.cardanoscan.io/transaction/8b5d6ec510e07b6cebc3c2f986624574d00e70c87e68f05c26bbe04fb5eaba25) |
+| 7 | Live 30-day Orderbook Listing (`ListForBuyout` @ 21.5 ADA, active on dApp) | [`8d2dc277...bcd20de`](https://preprod.cardanoscan.io/transaction/8d2dc2773012e20d2891531d2b1041b8d70a79c8e4116a49ad43c573abcd20de) |
 
 ---
 
@@ -127,18 +127,30 @@ All `.env` and `.env.local` files are gitignored. Choose the file matching what 
 | File | Used by | Purpose |
 |---|---|---|
 | `off-chain/.env.local` (copy from `off-chain/.env.example`) | `off-chain` CLI & scripts | `MNEMONIC`, optional `DEMETER_API_KEY` / `BLOCKFROST_API_KEY` / `KOIOS_API_KEY`. Falls back automatically to `KoiosProvider("preprod")` when keys are omitted. |
-| `frontend/.env.local` (copy from `frontend/.env.example`) | `just frontend` (Vite dApp) | Browser-only `VITE_*` variables (`VITE_CARDANO_NETWORK`, optional `VITE_DEMETER_API_KEY`, `VITE_BLOCKFROST_API_KEY`, `VITE_KOIOS_API_KEY`). Vite reads **only** `VITE_*` from `frontend/`, preventing server-side keys from leaking into client bundles. Leave empty to use Koios via the built-in Vite proxy. |
+| `frontend/.env.local` (copy from `frontend/.env.example`) | `just frontend` (Vite dApp) | Browser-only `VITE_*` variables (`VITE_CARDANO_NETWORK`, optional `VITE_DEMETER_BLOCKFROST_URL`, `VITE_DEMETER_API_KEY`, `VITE_BLOCKFROST_API_KEY`, `VITE_KOIOS_API_KEY`). **Note:** every `VITE_*` variable is public in client JS; leave keys empty for production builds to use Koios via the built-in Vite proxy, or use a server-side proxy for private keys. |
 | `.env` (optional, copy from `.env.example`) | Local Yaci DevKit | Shared `INDEXER_URL` / `YACI_ADMIN_URL` seam written by `just -f devnet/Justfile dev`. |
 
 ## Quickstart
 
 ```bash
+just demo       # One-command quickstart: compile Plutus V3 + off-chain SDK and launch the Preprod dApp
+```
+
+Or run each step individually:
+
+```bash
 just build      # Compile Aiken validators (Plutus V3) & bundle off-chain SDK
-just test       # Run 55 Aiken unit tests + 11 off-chain unit tests (+ devnet if running)
+just test       # Run 69 Aiken unit tests + 11 off-chain unit tests (+ devnet if running)
 just frontend   # Start the Preprod web dApp (Vite + React + CIP-30) on http://localhost:5173
 ```
 
-> **Note on `just test`:** Without a running local Yaci DevKit (`INDEXER_URL`), the 2 off-chain integration tests (`contract.integration.test.ts`, `treasury.integration.test.ts`) and the `devnet` smoke test gracefully skip while all **55 Aiken checks** and **11 off-chain unit tests** execute. To run the full integration suite against a local devnet, start Yaci DevKit (`just -f devnet/Justfile dev` on Linux/macOS or `just -f devnet/Justfile docker-up` on Windows) and re-run `just test`.
+To test with your own Demeter / Blockfrost key in local dev:
+
+```bash
+cp frontend/.env.example frontend/.env.local   # set VITE_DEMETER_API_KEY (or leave empty for Koios proxy)
+```
+
+> **Note on `just test`:** Without a running local Yaci DevKit (`INDEXER_URL`), the 2 off-chain integration tests (`contract.integration.test.ts`, `treasury.integration.test.ts`) and the `devnet` smoke test gracefully skip while all **69 Aiken checks** and **11 off-chain unit tests** execute. To run the full integration suite against a local devnet, start Yaci DevKit (`just -f devnet/Justfile dev` on Linux/macOS or `just -f devnet/Justfile docker-up` on Windows) and re-run `just test`.
 
 ## Troubleshooting
 

@@ -38,6 +38,9 @@ build: build-on-chain build-off-chain
 test: build-on-chain test-on-chain test-off-chain test-integration
     @echo '{{BOLD + BLACK + BG_GREEN}}  ✓  All tests passed  {{NORMAL}}'
 
+# One-command quickstart: build on-chain + off-chain and launch the Preprod dApp.
+demo: build frontend
+
 # --- Frontend (Vite + React) ---
 [unix]
 frontend:

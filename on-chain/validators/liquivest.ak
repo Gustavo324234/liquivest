@@ -118,39 +118,46 @@ validator stream(
             )
           let k = list.length(matching_inputs)
 
-          let valid_continuations =
+          let continuations =
             list.filter(
               tx.outputs,
               fn(o) {
-                let no_extra_tokens =
-                  list.all(
-                    assets.flatten(o.value),
-                    fn(item) {
-                      let (p, n, _) = item
-                      p == ada_policy_id || list.any(
-                        datum.schedule.vesting,
-                        fn(a) { a.policy == p && a.name == n },
-                      )
-                    },
-                  )
-                let preserves_unvested =
-                  list.all(
-                    datum.schedule.vesting,
-                    fn(a) {
-                      let vested =
-                        vested_quantity(
-                          a.total,
-                          datum.schedule.start_time,
-                          datum.schedule.end_time,
-                          now,
-                        )
-                      assets.quantity_of(o.value, a.policy, a.name) >= a.total - vested
-                    },
-                  )
-                o.address == own_input.address && o.datum == own_input.datum && o.reference_script == None && no_extra_tokens && preserves_unvested
+                o.address == own_input.address && o.datum == own_input.datum
               },
             )
-          list.length(valid_continuations) >= k
+          let holds_full_remainder =
+            fn(o: Output) {
+              let no_extra_tokens =
+                list.all(
+                  assets.flatten(o.value),
+                  fn(item) {
+                    let (p, n, _) = item
+                    p == ada_policy_id || list.any(
+                      datum.schedule.vesting,
+                      fn(a) { a.policy == p && a.name == n },
+                    )
+                  },
+                )
+              let preserves_unvested =
+                list.all(
+                  datum.schedule.vesting,
+                  fn(a) {
+                    let vested =
+                      vested_quantity(
+                        a.total,
+                        datum.schedule.start_time,
+                        datum.schedule.end_time,
+                        now,
+                      )
+                    assets.quantity_of(o.value, a.policy, a.name) >= a.total - vested
+                  },
+                )
+              o.reference_script == None && no_extra_tokens && preserves_unvested
+            }
+          list.length(continuations) >= k && list.all(
+            continuations,
+            holds_full_remainder,
+          )
         }
       }
 
@@ -176,20 +183,27 @@ validator stream(
           list.filter_map(
             datum.schedule.vesting,
             fn(asset) {
-              let unvested =
-                asset.total - vested_quantity(
+              let vested =
+                vested_quantity(
                   asset.total,
                   datum.schedule.start_time,
                   datum.schedule.end_time,
                   ub,
                 )
+              let unvested = asset.total - vested
               let in_utxo =
                 assets.quantity_of(own_input.value, asset.policy, asset.name)
-              let owed =
+              let raw_owed =
                 if in_utxo > unvested {
                   in_utxo - unvested
                 } else {
                   0
+                }
+              let owed =
+                if raw_owed > vested {
+                  vested
+                } else {
+                  raw_owed
                 }
               if owed > 0 {
                 Some((asset.policy, asset.name, owed))
@@ -241,20 +255,27 @@ validator stream(
           list.filter_map(
             datum.schedule.vesting,
             fn(asset) {
-              let unvested =
-                asset.total - vested_quantity(
+              let vested =
+                vested_quantity(
                   asset.total,
                   datum.schedule.start_time,
                   datum.schedule.end_time,
                   ub,
                 )
+              let unvested = asset.total - vested
               let in_utxo =
                 assets.quantity_of(own_input.value, asset.policy, asset.name)
-              let owed =
+              let raw_owed =
                 if in_utxo > unvested {
                   in_utxo - unvested
                 } else {
                   0
+                }
+              let owed =
+                if raw_owed > vested {
+                  vested
+                } else {
+                  raw_owed
                 }
               if owed > 0 {
                 Some((asset.policy, asset.name, owed))
@@ -298,7 +319,12 @@ validator stream(
           tx,
           own_ref,
           own_input,
-          StreamDatum { ..datum, revocable: False, buyout_ask: None },
+          StreamDatum {
+            ..datum,
+            revocable: False,
+            buyout_ask: None,
+            buyout_deadline: None,
+          },
         )
         True
       }
@@ -355,9 +381,14 @@ validator stream(
       }
 
       TransferBeneficiary { new_beneficiary } -> {
-        // Free transfer of the stream to another beneficiary (no sale).
-        // Not blocked by pause_protocol; not allowed while listed for buyout.
+        // Free transfer of an irrevocable stream to another beneficiary (no sale).
+        // Not blocked by pause_protocol; not allowed while listed or revocable.
+        expect !datum.revocable
         expect datum.buyout_ask == None
+        expect datum.schedule.start_time < datum.schedule.end_time
+        expect datum.schedule.end_time < datum.schedule.recovery_time
+        expect bundle_well_formed(datum.schedule.vesting)
+        expect datum.schedule.vesting != []
         expect new_beneficiary != datum.schedule.beneficiary
         expect
           authorization.is_authorized(
@@ -385,6 +416,8 @@ validator stream(
         // amounts can never jump retroactively (including in-course revocable streams).
         expect added_lovelace > 0
         expect datum.buyout_ask == None
+        expect datum.schedule.start_time < datum.schedule.end_time
+        expect bundle_well_formed(datum.schedule.vesting)
         expect
           authorization.is_authorized(
             datum.schedule.locker,
@@ -596,6 +629,7 @@ validator stream(
 
       SplitStream { split_bps } -> {
         expect split_bps >= 1_000 && split_bps <= 9_000
+        expect !datum.revocable
         expect datum.buyout_ask == None
         expect
           authorization.is_authorized(
@@ -605,6 +639,7 @@ validator stream(
           )
         expect datum.schedule.start_time < datum.schedule.end_time
         expect bundle_well_formed(datum.schedule.vesting)
+        expect datum.schedule.vesting != []
 
         expect [only_script_in] =
           list.filter(
@@ -1852,7 +1887,7 @@ test fail_topup_irrevocable_after_start() fail {
 test fail_topup_underfunded_continuation() fail {
   let ref = mock_output_reference(0)
   let datum = topup_datum(True, 100_000_000)
-  let tx = topup_tx(ref, datum, 110_000_000, 30_000_000, locker_pkh, 1_500)
+  let tx = topup_tx(ref, datum, 110_000_000, 30_000_000, locker_pkh, 500)
   stream.spend(
     test_settings_policy,
     test_settings_token_name,
@@ -1866,7 +1901,7 @@ test fail_topup_underfunded_continuation() fail {
 test fail_topup_without_locker_signature() fail {
   let ref = mock_output_reference(0)
   let datum = topup_datum(True, 100_000_000)
-  let tx = topup_tx(ref, datum, 130_000_000, 30_000_000, ben_pkh, 1_500)
+  let tx = topup_tx(ref, datum, 130_000_000, 30_000_000, ben_pkh, 500)
   stream.spend(
     test_settings_policy,
     test_settings_token_name,
@@ -1958,7 +1993,7 @@ test success_split_stream_25_75_preserves_stake_and_totals() {
   let datum =
     StreamDatum {
       schedule: base_schedule(100_000_000),
-      revocable: True,
+      revocable: False,
       buyout_ask: None,
       buyout_deadline: None,
     }
@@ -2288,6 +2323,435 @@ test fail_list_buyout_on_invalid_chronology_stream() fail {
     test_settings_token_name,
     Some(datum),
     ListForBuyout { ask_lovelace: 1_000_000_000, deadline: None },
+    ref,
+    tx,
+  )
+}
+
+
+// ============================================================================
+// Security Audit Hardening Tests (negative + edge cases)
+// ============================================================================
+
+test fail_split_stream_on_revocable_stream() fail {
+  let ref = mock_output_reference(0)
+  let datum =
+    StreamDatum {
+      schedule: base_schedule(100_000_000),
+      revocable: True,
+      buyout_ask: None,
+      buyout_deadline: None,
+    }
+  let tx = split_tx(ref, datum, 100_000_000, 2_500, 25_000_000, 75_000_000)
+  stream.spend(
+    test_settings_policy,
+    test_settings_token_name,
+    Some(datum),
+    SplitStream { split_bps: 2_500 },
+    ref,
+    tx,
+  )
+}
+
+test fail_transfer_beneficiary_on_revocable_stream() fail {
+  let ref = mock_output_reference(0)
+  let datum =
+    StreamDatum {
+      schedule: base_schedule(100_000_000),
+      revocable: True,
+      buyout_ask: None,
+      buyout_deadline: None,
+    }
+  let tx = transfer_tx(ref, datum, transferred(datum, buyer_pkh), ben_pkh)
+  stream.spend(
+    test_settings_policy,
+    test_settings_token_name,
+    Some(datum),
+    TransferBeneficiary { new_beneficiary: VerificationKey(buyer_pkh) },
+    ref,
+    tx,
+  )
+}
+
+test fail_revoke_on_irrevocable_stream() fail {
+  let ref = mock_output_reference(0)
+  let datum =
+    StreamDatum {
+      schedule: base_schedule(100_000_000),
+      revocable: False,
+      buyout_ask: None,
+      buyout_deadline: None,
+    }
+  let tx =
+    Transaction {
+      ..placeholder,
+      inputs: [mk_stream_input(ref, 100_000_000, datum)],
+      outputs: [mk_payout(ben_pkh, 50_000_000, ref)],
+      extra_signatories: [locker_pkh],
+      validity_range: finite_range(1_400, 1_500),
+    }
+      |> with_settings(False)
+  stream.spend(
+    test_settings_policy,
+    test_settings_token_name,
+    Some(datum),
+    Revoke,
+    ref,
+    tx,
+  )
+}
+
+test fail_revoke_underpaying_beneficiary() fail {
+  let ref = mock_output_reference(0)
+  let datum =
+    StreamDatum {
+      schedule: base_schedule(100_000_000),
+      revocable: True,
+      buyout_ask: None,
+      buyout_deadline: None,
+    }
+  // At ub = 1_500 (50% vested), owed = 50_000_000 lovelace; paying 49_999_999 must fail.
+  let tx =
+    Transaction {
+      ..placeholder,
+      inputs: [mk_stream_input(ref, 100_000_000, datum)],
+      outputs: [mk_payout(ben_pkh, 49_999_999, ref)],
+      extra_signatories: [locker_pkh],
+      validity_range: finite_range(1_400, 1_500),
+    }
+      |> with_settings(False)
+  stream.spend(
+    test_settings_policy,
+    test_settings_token_name,
+    Some(datum),
+    Revoke,
+    ref,
+    tx,
+  )
+}
+
+test success_revoke_overfunded_returns_excess_to_locker() {
+  let ref = mock_output_reference(0)
+  let datum =
+    StreamDatum {
+      schedule: base_schedule(100_000_000),
+      revocable: True,
+      buyout_ask: None,
+      buyout_deadline: None,
+    }
+  // UTxO holds 120M (> 100M total). At 50% vested, owed is capped at vested (50M),
+  // so the 20M overfunding excess returns to the locker.
+  let tx =
+    Transaction {
+      ..placeholder,
+      inputs: [mk_stream_input(ref, 120_000_000, datum)],
+      outputs: [mk_payout(ben_pkh, 50_000_000, ref)],
+      extra_signatories: [locker_pkh],
+      validity_range: finite_range(1_400, 1_500),
+    }
+      |> with_settings(False)
+  stream.spend(
+    test_settings_policy,
+    test_settings_token_name,
+    Some(datum),
+    Revoke,
+    ref,
+    tx,
+  )
+}
+
+test success_cancel_overfunded_returns_excess_to_locker() {
+  let ref = mock_output_reference(0)
+  let datum =
+    StreamDatum {
+      schedule: base_schedule(100_000_000),
+      revocable: False,
+      buyout_ask: None,
+      buyout_deadline: None,
+    }
+  // UTxO holds 102M (> 100M total). Post-recovery, beneficiary gets 100M total
+  // and locker recovers the 2M surplus.
+  let tx =
+    Transaction {
+      ..placeholder,
+      inputs: [mk_stream_input(ref, 102_000_000, datum)],
+      outputs: [mk_payout(ben_pkh, 100_000_000, ref)],
+      extra_signatories: [locker_pkh],
+      validity_range: finite_range(3_500, 3_600),
+    }
+  stream.spend(
+    test_settings_policy,
+    test_settings_token_name,
+    Some(datum),
+    Cancel,
+    ref,
+    tx,
+  )
+}
+
+test fail_claim_without_beneficiary_signature() fail {
+  let ref = mock_output_reference(0)
+  let datum =
+    StreamDatum {
+      schedule: base_schedule(100_000_000),
+      revocable: False,
+      buyout_ask: None,
+      buyout_deadline: None,
+    }
+  let tx =
+    Transaction {
+      ..placeholder,
+      inputs: [mk_stream_input(ref, 100_000_000, datum)],
+      outputs: [
+        mk_stream_output(stream_addr(treasury_stake_hash), 50_000_000, datum),
+      ],
+      extra_signatories: [locker_pkh],
+      validity_range: finite_range(1_500, 1_600),
+    }
+  stream.spend(
+    test_settings_policy,
+    test_settings_token_name,
+    Some(datum),
+    Claim,
+    ref,
+    tx,
+  )
+}
+
+test fail_claim_partial_draining_unvested() fail {
+  let ref = mock_output_reference(0)
+  let datum =
+    StreamDatum {
+      schedule: base_schedule(100_000_000),
+      revocable: False,
+      buyout_ask: None,
+      buyout_deadline: None,
+    }
+  // At now = 1_500 (50% vested), 50_000_000 must remain; leaving 49_999_999 must fail.
+  let tx =
+    Transaction {
+      ..placeholder,
+      inputs: [mk_stream_input(ref, 100_000_000, datum)],
+      outputs: [
+        mk_stream_output(stream_addr(treasury_stake_hash), 49_999_999, datum),
+      ],
+      extra_signatories: [ben_pkh],
+      validity_range: finite_range(1_500, 1_600),
+    }
+  stream.spend(
+    test_settings_policy,
+    test_settings_token_name,
+    Some(datum),
+    Claim,
+    ref,
+    tx,
+  )
+}
+
+test fail_claim_multi_input_double_satisfaction() fail {
+  let ref0 = mock_output_reference(0)
+  let ref1 = mock_output_reference(1)
+  let datum =
+    StreamDatum {
+      schedule: base_schedule(100_000_000),
+      revocable: False,
+      buyout_ask: None,
+      buyout_deadline: None,
+    }
+  // Two identical stream inputs (k = 2) with only 1 continuing output must fail.
+  let tx =
+    Transaction {
+      ..placeholder,
+      inputs: [
+        mk_stream_input(ref0, 100_000_000, datum),
+        mk_stream_input(ref1, 100_000_000, datum),
+      ],
+      outputs: [
+        mk_stream_output(stream_addr(treasury_stake_hash), 50_000_000, datum),
+      ],
+      extra_signatories: [ben_pkh],
+      validity_range: finite_range(1_500, 1_600),
+    }
+  stream.spend(
+    test_settings_policy,
+    test_settings_token_name,
+    Some(datum),
+    Claim,
+    ref0,
+    tx,
+  )
+}
+
+test fail_revoke_without_locker_signature() fail {
+  let ref = mock_output_reference(0)
+  let datum =
+    StreamDatum {
+      schedule: base_schedule(100_000_000),
+      revocable: True,
+      buyout_ask: None,
+      buyout_deadline: None,
+    }
+  let tx =
+    Transaction {
+      ..placeholder,
+      inputs: [mk_stream_input(ref, 100_000_000, datum)],
+      outputs: [mk_payout(ben_pkh, 50_000_000, ref)],
+      extra_signatories: [ben_pkh],
+      validity_range: finite_range(1_400, 1_500),
+    }
+      |> with_settings(False)
+  stream.spend(
+    test_settings_policy,
+    test_settings_token_name,
+    Some(datum),
+    Revoke,
+    ref,
+    tx,
+  )
+}
+
+test fail_revoke_multi_input_double_satisfaction() fail {
+  let ref0 = mock_output_reference(0)
+  let ref1 = mock_output_reference(1)
+  let datum =
+    StreamDatum {
+      schedule: base_schedule(100_000_000),
+      revocable: True,
+      buyout_ask: None,
+      buyout_deadline: None,
+    }
+  // Only one payout tagged with ref0; validating ref1 must fail.
+  let tx =
+    Transaction {
+      ..placeholder,
+      inputs: [
+        mk_stream_input(ref0, 100_000_000, datum),
+        mk_stream_input(ref1, 100_000_000, datum),
+      ],
+      outputs: [mk_payout(ben_pkh, 50_000_000, ref0)],
+      extra_signatories: [locker_pkh],
+      validity_range: finite_range(1_400, 1_500),
+    }
+      |> with_settings(False)
+  stream.spend(
+    test_settings_policy,
+    test_settings_token_name,
+    Some(datum),
+    Revoke,
+    ref1,
+    tx,
+  )
+}
+
+test fail_buyout_underpaying_fee_collector() fail {
+  let ref = mock_output_reference(0)
+  let datum =
+    StreamDatum {
+      schedule: base_schedule(1_200_000_000),
+      revocable: False,
+      buyout_ask: Some(1_000_000_000),
+      buyout_deadline: None,
+    }
+  let next_datum =
+    StreamDatum {
+      schedule: VestingDatum {
+        ..datum.schedule,
+        beneficiary: VerificationKey(buyer_pkh),
+      },
+      revocable: False,
+      buyout_ask: None,
+      buyout_deadline: None,
+    }
+  // Required fee is 3_000_000; paying 2_999_999 must fail.
+  let tx =
+    Transaction {
+      ..placeholder,
+      inputs: [mk_stream_input(ref, 1_200_000_000, datum)],
+      outputs: [
+        mk_payout(ben_pkh, 997_000_000, ref),
+        mk_payout(test_fee_collector, 2_999_999, ref),
+        mk_stream_output(
+          stream_addr(treasury_stake_hash),
+          1_200_000_000,
+          next_datum,
+        ),
+      ],
+    }
+      |> with_settings(False)
+  stream.spend(
+    test_settings_policy,
+    test_settings_token_name,
+    Some(datum),
+    BuyoutStream { new_beneficiary: VerificationKey(buyer_pkh) },
+    ref,
+    tx,
+  )
+}
+
+test fail_list_for_buyout_below_min_ask() fail {
+  let ref = mock_output_reference(0)
+  let datum =
+    StreamDatum {
+      schedule: base_schedule(100_000_000),
+      revocable: False,
+      buyout_ask: None,
+      buyout_deadline: None,
+    }
+  let listed = StreamDatum { ..datum, buyout_ask: Some(4_999_999) }
+  let tx =
+    Transaction {
+      ..placeholder,
+      inputs: [mk_stream_input(ref, 100_000_000, datum)],
+      outputs: [
+        mk_stream_output(stream_addr(treasury_stake_hash), 100_000_000, listed),
+      ],
+      extra_signatories: [ben_pkh],
+    }
+      |> with_settings(False)
+  stream.spend(
+    test_settings_policy,
+    test_settings_token_name,
+    Some(datum),
+    ListForBuyout { ask_lovelace: 4_999_999, deadline: None },
+    ref,
+    tx,
+  )
+}
+
+test fail_confirm_stream_without_locker_signature() fail {
+  let ref = mock_output_reference(0)
+  let datum =
+    StreamDatum {
+      schedule: base_schedule(100_000_000),
+      revocable: True,
+      buyout_ask: None,
+      buyout_deadline: None,
+    }
+  let next_datum =
+    StreamDatum {
+      ..datum,
+      revocable: False,
+      buyout_ask: None,
+      buyout_deadline: None,
+    }
+  let tx =
+    Transaction {
+      ..placeholder,
+      inputs: [mk_stream_input(ref, 100_000_000, datum)],
+      outputs: [
+        mk_stream_output(
+          stream_addr(treasury_stake_hash),
+          100_000_000,
+          next_datum,
+        ),
+      ],
+      extra_signatories: [ben_pkh],
+    }
+  stream.spend(
+    test_settings_policy,
+    test_settings_token_name,
+    Some(datum),
+    ConfirmStream,
     ref,
     tx,
   )

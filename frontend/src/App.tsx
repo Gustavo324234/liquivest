@@ -62,9 +62,10 @@ export default function App() {
   const [networkOk, setNetworkOk] = useState(true);
   const [walletAssets, setWalletAssets] = useState<WalletAssetOption[]>([]);
 
-  // Protocol state
+  // Protocol state (scoped per network so devnet deployments never overwrite Preprod)
+  const deploymentStorageKey = `liquivest_settings_deployment_${network}`;
   const [deployment, setDeployment] = useState<SettingsDeployment | null>(() => {
-    const saved = localStorage.getItem("liquivest_settings_deployment");
+    const saved = localStorage.getItem(deploymentStorageKey);
     return saved
       ? (JSON.parse(saved) as SettingsDeployment)
       : network === "preprod"
@@ -172,11 +173,15 @@ export default function App() {
 
   const refreshData = useCallback(async () => {
     if (!contract || !settingsClient) return;
+    let authErr: string | null = null;
     try {
       const s = await settingsClient.read();
       setSettingsState(s);
-    } catch {
-      // Settings not yet indexed
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      if (/401|403|unauthorized|forbidden|invalid.*key/i.test(msg)) {
+        authErr = msg;
+      }
     }
     try {
       const extraStakes = [
@@ -185,13 +190,25 @@ export default function App() {
       ].filter((v, i, a): v is string => Boolean(v) && a.indexOf(v) === i);
       const discovered = await contract.fetchGlobalStreams(extraStakes);
       setStreams(discovered);
-    } catch {
-      // Transient fetch error
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      if (/401|403|unauthorized|forbidden|invalid.*key/i.test(msg)) {
+        authErr = msg;
+      }
+    }
+    if (authErr) {
+      setStatusKind("error");
+      setStatusMsg(
+        tr(
+          `Provider authentication error (${providerLabel}): check your API key or network in frontend/.env.local.`,
+          `Error de autenticación del proveedor (${providerLabel}): revisá tu API key o red en frontend/.env.local.`,
+        ),
+      );
     }
     if (wallet) {
       refreshWalletAssets(wallet);
     }
-  }, [contract, settingsClient, stakeHash, network, wallet, refreshWalletAssets]);
+  }, [contract, settingsClient, stakeHash, network, wallet, providerLabel, refreshWalletAssets]);
 
   useEffect(() => {
     refreshData();
@@ -224,6 +241,17 @@ export default function App() {
     } finally {
       setBusy(false);
     }
+  }
+
+  function disconnectWallet() {
+    setWallet(null);
+    setAddress("");
+    setPkh("");
+    setStakeHash("");
+    setNetworkOk(true);
+    setWalletAssets([]);
+    setStatusKind("info");
+    setStatusMsg(tr("Wallet disconnected.", "Wallet desconectada."));
   }
 
   function friendlyError(err: unknown): string {
@@ -262,7 +290,7 @@ export default function App() {
     async (txHash: string, label: string) => {
       const runId = ++pollRunRef.current;
       setTxConfirmState("confirming");
-      const maxAttempts = 30;
+      const maxAttempts = 40;
       const intervalMs = 3000;
       const fetcher = provider as unknown as {
         fetchTxInfo?: (hash: string) => Promise<unknown>;
@@ -282,6 +310,12 @@ export default function App() {
                 `${label}: ${t.confirmed} (${shortHash(txHash, 8, 6)})`,
               );
               await refreshData();
+              // Second delayed refresh so Eternl/Lace UTxO caches catch up after block inclusion.
+              setTimeout(() => {
+                if (pollRunRef.current === runId) {
+                  void refreshData();
+                }
+              }, 4000);
               return;
             }
           }
@@ -295,6 +329,13 @@ export default function App() {
 
       if (pollRunRef.current === runId) {
         setTxConfirmState("idle");
+        setStatusKind("info");
+        setStatusMsg(
+          `${label}: ${tr(
+            "Still pending after 2 min — verify status on Cardanoscan and click Refresh Chain.",
+            "Sigue pendiente tras 2 min — revisá el estado en Cardanoscan y presioná Actualizar.",
+          )}`,
+        );
         await refreshData();
       }
     },
@@ -305,6 +346,26 @@ export default function App() {
     if (!wallet) {
       setStatusKind("error");
       setStatusMsg(tr("Connect a CIP-30 wallet first.", "Conectá una wallet CIP-30 primero."));
+      return;
+    }
+    if (!networkOk) {
+      setStatusKind("error");
+      setStatusMsg(
+        tr(
+          "Wallet is not on Preprod (networkId 0). Switch your CIP-30 wallet to Preprod and reconnect.",
+          "La wallet no está en Preprod (networkId 0). Cambiá tu wallet CIP-30 a Preprod y volvé a conectar.",
+        ),
+      );
+      return;
+    }
+    if (txConfirmState === "confirming") {
+      setStatusKind("info");
+      setStatusMsg(
+        tr(
+          "Wait for the previous transaction to confirm on-chain before submitting another.",
+          "Esperá a que la transacción anterior confirme on-chain antes de enviar otra.",
+        ),
+      );
       return;
     }
     setBusy(true);
@@ -368,6 +429,7 @@ export default function App() {
 
   const buyoutFeeBps = settingsState?.current.buyoutFeeBps ?? 30;
   const isPaused = settingsState?.current.paused ?? false;
+  const txLocked = busy || txConfirmState === "confirming" || (Boolean(wallet) && !networkOk);
 
   return (
     <div className="lv-shell">
@@ -401,7 +463,7 @@ export default function App() {
           {wallet && contract && (
             <button
               className="lv-btn lv-btn-secondary"
-              disabled={busy}
+              disabled={txLocked}
               onClick={() =>
                 executeTx(tr("Mint 10,000 Demo tUSDM", "Mintear 10,000 Demo tUSDM"), () =>
                   contract.mintDemoToken({ assetName: "tUSDM", quantity: 10_000n }),
@@ -438,9 +500,19 @@ export default function App() {
               </button>
             </div>
           ) : (
-            <span className={`lv-pill mono ${networkOk ? "lv-pill-emerald" : "lv-pill-rose"}`}>
-              {shortHash(address, 10, 6)}
-            </span>
+            <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+              <span className={`lv-pill mono ${networkOk ? "lv-pill-emerald" : "lv-pill-rose"}`}>
+                {shortHash(address, 10, 6)}
+              </span>
+              <button
+                className="lv-btn lv-btn-secondary"
+                disabled={busy}
+                onClick={disconnectWallet}
+                title={tr("Disconnect / switch wallet", "Desconectar / cambiar wallet")}
+              >
+                {tr("Disconnect", "Salir")}
+              </button>
+            </div>
           )}
         </div>
       </header>
@@ -563,7 +635,7 @@ export default function App() {
           walletConnected={Boolean(wallet)}
           buyoutFeeBps={buyoutFeeBps}
           nowMs={nowMs}
-          busy={busy}
+          busy={txLocked}
           onRefresh={refreshData}
           onExecuteTx={executeTx}
         />
@@ -579,7 +651,7 @@ export default function App() {
           walletConnected={Boolean(wallet)}
           buyoutFeeBps={buyoutFeeBps}
           nowMs={nowMs}
-          busy={busy}
+          busy={txLocked}
           onExecuteTx={executeTx}
         />
       )}
@@ -591,7 +663,7 @@ export default function App() {
           walletAddress={address}
           walletAssets={walletAssets}
           walletConnected={Boolean(wallet)}
-          busy={busy}
+          busy={txLocked}
           onExecuteTx={executeTx}
         />
       )}
@@ -606,7 +678,7 @@ export default function App() {
           settingsClient={settingsClient}
           pkh={pkh}
           address={address}
-          busy={busy}
+          busy={txLocked}
           onExecuteTx={executeTx}
         />
       )}
@@ -622,10 +694,10 @@ export default function App() {
           deployment={deployment}
           settingsState={settingsState}
           pkh={pkh}
-          busy={busy}
+          busy={txLocked}
           onDeploymentChange={(d) => {
             setDeployment(d);
-            localStorage.setItem("liquivest_settings_deployment", JSON.stringify(d));
+            localStorage.setItem(deploymentStorageKey, JSON.stringify(d));
           }}
           onExecuteTx={executeTx}
         />

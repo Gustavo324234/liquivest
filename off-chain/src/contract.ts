@@ -826,7 +826,8 @@ export class LiquiVestContract {
                 (a) => a.unit === `${asset.policyId}${asset.assetName}`,
               )?.quantity ?? "0",
             );
-      const owed = inUtxo > unvested ? inUtxo - unvested : 0n;
+      const rawOwed = inUtxo > unvested ? inUtxo - unvested : 0n;
+      const owed = rawOwed > vestedAtUb ? vestedAtUb : rawOwed;
       return { ...asset, owed };
     });
     const owedAssets = owedByAsset.filter((a) => a.owed > 0n);
@@ -891,7 +892,8 @@ export class LiquiVestContract {
       );
       const unvested = asset.total - vestedAtUb;
       const inUtxo = amountOf(params.streamUtxo, asset.policyId, asset.assetName);
-      const owed = inUtxo > unvested ? inUtxo - unvested : 0n;
+      const rawOwed = inUtxo > unvested ? inUtxo - unvested : 0n;
+      const owed = rawOwed > vestedAtUb ? vestedAtUb : rawOwed;
       return { ...asset, owed };
     });
     const owedAssets = owedByAsset.filter((a) => a.owed > 0n);
@@ -1028,6 +1030,9 @@ export class LiquiVestContract {
     const { datum } = this.decodeStreamUtxo(params.streamUtxo);
     if (datum.schedule.beneficiary.kind !== "key") {
       throw new Error("Beneficiary must be a verification key");
+    }
+    if (datum.revocable) {
+      throw new Error("Confirm the stream irrevocable before transferring beneficiary");
     }
     if (datum.buyoutAsk !== null) {
       throw new Error("Cancel the buyout listing before transferring");
@@ -1270,6 +1275,9 @@ export class LiquiVestContract {
       throw new Error("splitBps must be an integer between 1000 (10%) and 9000 (90%)");
     }
     const { datum } = this.decodeStreamUtxo(params.streamUtxo);
+    if (datum.revocable) {
+      throw new Error("Cannot split a revocable stream");
+    }
     if (datum.buyoutAsk !== null) {
       throw new Error("Cannot split a stream while it is listed for buyout");
     }
