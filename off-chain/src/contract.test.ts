@@ -153,4 +153,122 @@ describe("LiquiVestContract pure helpers", () => {
     await expect(contract.resolveFeeCollectorAddress()).resolves.toEqual({ address: expectedFeeCollector, hash: feeCollectorHash });
     await expect(contract.resolveFeeCollectorAddress(wrong)).rejects.toThrow(/feeCollectorAddress does not match/);
   });
+
+  it("encodes splitStream redeemer and validates splitBps bounds and totals", async () => {
+    expect(streamRedeemer.splitStream(2500)).toEqual({ alternative: 10, fields: [2500] });
+
+    const mockProvider = {} as never;
+    const mockWallet = {} as never;
+    const contract = new LiquiVestContract({
+      provider: mockProvider,
+      network: "preprod",
+      wallet: mockWallet,
+      settings: {
+        policyId: "11".repeat(28),
+        tokenName: "73657474696e6773",
+        address: "addr_test1...",
+      },
+    });
+
+    const dummyUtxo = {
+      input: { txHash: "aa".repeat(32), outputIndex: 0 },
+      output: {
+        address: contract.getStreamAddress("22".repeat(28)),
+        amount: [{ unit: "lovelace", quantity: "40000000" }],
+        plutusData: "",
+      },
+    } as any;
+
+    await expect(contract.splitStream({ streamUtxo: dummyUtxo, splitBps: 500 })).rejects.toThrow(
+      /splitBps must be an integer between 1000/,
+    );
+    await expect(contract.splitStream({ streamUtxo: dummyUtxo, splitBps: 9500 })).rejects.toThrow(
+      /splitBps must be an integer between 1000/,
+    );
+
+    const datum: StreamDatum = {
+      schedule: {
+        beneficiary: { kind: "key", hash: "11".repeat(28) },
+        locker: { kind: "key", hash: "22".repeat(28) },
+        vesting: [{ policyId: "", assetName: "", total: 40_000_000n }],
+        startTime: 1000,
+        endTime: 2000,
+        recoveryTime: 3000,
+      },
+      revocable: false,
+      buyoutAsk: null,
+      buyoutDeadline: null,
+    };
+
+    let capturedParts: any[] = [];
+    (contract as any).decodeStreamUtxo = () => ({ utxo: dummyUtxo, datum, lovelace: 40_000_000n });
+    (contract as any).builder = {
+      build: async (parts: any[]) => {
+        capturedParts = parts;
+        return { unsignedTx: "mock" };
+      },
+    };
+
+    await contract.splitStream({ streamUtxo: dummyUtxo, splitBps: 2500 });
+    const outputs = capturedParts.filter((p) => p.kind === "output");
+    expect(outputs).toHaveLength(2);
+    expect(outputs[0].output.amount.coin).toBe("10000001");
+    expect(outputs[1].output.amount.coin).toBe("30000001");
+  });
+
+  it("sorts multi-asset bundles (ADA + tUSDM) and builds createBatchStreams atomically", async () => {
+    const mockProvider = {} as never;
+    const mockWallet = {} as never;
+    const contract = new LiquiVestContract({
+      provider: mockProvider,
+      network: "preprod",
+      wallet: mockWallet,
+      settings: {
+        policyId: "11".repeat(28),
+        tokenName: "73657474696e6773",
+        address: "addr_test1...",
+      },
+    });
+
+    await expect(contract.createBatchStreams([])).rejects.toThrow(/At least one stream item/);
+
+    const benAddr = (contract as any).addressForCredential({ kind: "key", hash: "33".repeat(28) });
+    const lockerAddr = (contract as any).addressForCredential({ kind: "key", hash: "44".repeat(28) });
+    let capturedParts: any[] = [];
+    (contract as any).builder = {
+      readPayer: async () => ({ changeAddress: lockerAddr }),
+      build: async (parts: any[]) => {
+        capturedParts = parts;
+        return { unsignedTx: "mock-batch" };
+      },
+    };
+
+    const tusdmPolicy = "ab".repeat(28);
+    const tusdmHex = "745553444d";
+    await contract.createBatchStreams([
+      {
+        beneficiaryAddress: benAddr,
+        assets: [
+          { policyId: tusdmPolicy, assetName: tusdmHex, quantity: 5_000n },
+          { policyId: "", assetName: "", quantity: 2_000_000n },
+        ],
+        startTimeMs: 1_000,
+        endTimeMs: 2_000,
+        revocable: true,
+      },
+      {
+        beneficiaryAddress: benAddr,
+        amountLovelace: 10_000_000n,
+        startTimeMs: 1_000,
+        endTimeMs: 2_000,
+        revocable: false,
+      },
+    ]);
+
+    expect(capturedParts).toHaveLength(2);
+    // First output must have ADA ("") sorted before tUSDM policyId
+    expect(capturedParts[0].output.amount.coin).toBe("2000000");
+    expect(capturedParts[0].output.amount.multiasset[tusdmPolicy][tusdmHex]).toBe("5000");
+    expect(capturedParts[1].output.amount.coin).toBe("10000000");
+  });
 });

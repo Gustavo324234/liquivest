@@ -4,6 +4,7 @@ import {
   type Data,
   deserializeAddress,
   deserializeDatum,
+  ForgeScript,
   guard,
   type IEvaluator,
   type IFetcher,
@@ -13,6 +14,7 @@ import {
   mConStr1,
   mConStr2,
   mConStr3,
+  mint,
   mOutputReference,
   networkConfig,
   type NetworkInput,
@@ -24,6 +26,7 @@ import {
   serializeAddressObj,
   serializePlutusScript,
   spend,
+  stringToHex,
   TxBuilder,
   type TxWallet,
   type UTxO,
@@ -33,6 +36,7 @@ import {
   type Credential,
   credentialToData,
   slotStart,
+  sortVestingBundle,
   type VestingDatum,
   vestingDatumToData,
   vestedQuantity,
@@ -81,6 +85,19 @@ export type VestedAssetInput = {
   policyId: string;
   assetName: string;
   quantity: bigint;
+};
+
+export type CreateStreamParams = {
+  beneficiaryAddress: string;
+  /** ADA amount (legacy/simple). Ignored when `assets` is provided. */
+  amountLovelace?: bigint;
+  /** Multi-asset vesting schedule. If omitted, uses `amountLovelace` as ADA. */
+  assets?: VestedAssetInput[];
+  startTimeMs: number;
+  endTimeMs: number;
+  recoveryTimeMs?: number;
+  revocable: boolean;
+  preserveCallerStake?: boolean;
 };
 
 function isAdaAsset(policyId: string, assetName: string): boolean {
@@ -354,6 +371,116 @@ export class LiquiVestContract {
     return results;
   }
 
+  private resolveKoiosCredentialUrl(): string | null {
+    const providerBase = (
+      this.provider as unknown as {
+        _axiosInstance?: { defaults?: { baseURL?: string } };
+      }
+    )?._axiosInstance?.defaults?.baseURL;
+    if (providerBase && providerBase.toLowerCase().includes("koios")) {
+      return `${providerBase.replace(/\/+$/, "")}/credential_utxos`;
+    }
+    const net =
+      typeof this.network === "string" ? this.network.toLowerCase() : "";
+    if (net !== "preprod" && net !== "preview" && net !== "mainnet") {
+      return null;
+    }
+    const win = (
+      globalThis as unknown as {
+        window?: { location?: { hostname?: string } };
+      }
+    ).window;
+    if (win?.location?.hostname) {
+      const host = win.location.hostname;
+      if (host === "localhost" || host === "127.0.0.1" || host === "liquivest.orioncrea.com") {
+        return `/koios-${net}/api/v1/credential_utxos`;
+      }
+    }
+    const koiosSub = net === "mainnet" ? "api" : net;
+    return `https://${koiosSub}.koios.rest/api/v1/credential_utxos`;
+  }
+
+  /**
+   * Discovers all live stream UTxOs across the entire network for this validator
+   * (regardless of StakeCredential) via Koios `/credential_utxos`, merged and
+   * deduplicated with local `fetchStreams()` + `extraStakeHashes` for devnet fallback.
+   */
+  async fetchGlobalStreams(extraStakeHashes: string[] = []): Promise<DecodedStream[]> {
+    const byOutRef = new Map<string, DecodedStream>();
+    const addDecoded = (stream: DecodedStream) => {
+      const key = `${stream.utxo.input.txHash}#${stream.utxo.input.outputIndex}`;
+      if (!byOutRef.has(key)) byOutRef.set(key, stream);
+    };
+
+    const koiosUrl = this.resolveKoiosCredentialUrl();
+    if (koiosUrl && typeof fetch === "function") {
+      try {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 6000);
+        const res = await fetch(koiosUrl, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            _payment_credentials: [this.streamScriptHash],
+            _extended: true,
+          }),
+          signal: controller.signal,
+        });
+        clearTimeout(timer);
+        if (res.ok) {
+          const rows = (await res.json()) as Array<{
+            tx_hash: string;
+            tx_index: number;
+            address: string;
+            value: string;
+            asset_list?: Array<{
+              policy_id: string;
+              asset_name?: string;
+              quantity: string;
+            }>;
+            inline_datum?: { bytes?: string } | null;
+          }>;
+          for (const row of rows) {
+            if (!row.inline_datum?.bytes) continue;
+            const amount = [
+              { unit: "lovelace", quantity: String(row.value) },
+              ...(row.asset_list ?? []).map((a) => ({
+                unit: `${a.policy_id}${a.asset_name ?? ""}`,
+                quantity: String(a.quantity),
+              })),
+            ];
+            const utxo: UTxO = {
+              input: { txHash: row.tx_hash, outputIndex: Number(row.tx_index) },
+              output: {
+                address: row.address,
+                amount,
+                plutusData: row.inline_datum.bytes,
+              },
+            };
+            try {
+              addDecoded(this.decodeStreamUtxo(utxo));
+            } catch {
+              // Ignore non-stream UTxOs
+            }
+          }
+        }
+      } catch {
+        // Fallback to provider address queries below
+      }
+    }
+
+    const stakeQueries = [undefined, ...extraStakeHashes];
+    const settled = await Promise.allSettled(
+      stakeQueries.map((stake) => this.fetchStreams(stake)),
+    );
+    for (const item of settled) {
+      if (item.status === "fulfilled") {
+        for (const s of item.value) addDecoded(s);
+      }
+    }
+    return Array.from(byOutRef.values());
+  }
+
   private async fetchSettingsRef(): Promise<{
     utxo: UTxO;
     params: LiquiVestParams;
@@ -366,18 +493,7 @@ export class LiquiVestContract {
     return { utxo, params: state.current };
   }
 
-  async createStream(params: {
-    beneficiaryAddress: string;
-    /** ADA amount (legacy/simple). Ignored when `assets` is provided. */
-    amountLovelace?: bigint;
-    /** Multi-asset vesting schedule. If omitted, uses `amountLovelace` as ADA. */
-    assets?: VestedAssetInput[];
-    startTimeMs: number;
-    endTimeMs: number;
-    recoveryTimeMs?: number;
-    revocable: boolean;
-    preserveCallerStake?: boolean;
-  }): Promise<BuiltTx> {
+  private validateAndNormalizeStreamParams(params: CreateStreamParams) {
     if (!Number.isFinite(params.startTimeMs) || !Number.isFinite(params.endTimeMs)) {
       throw new Error("startTimeMs and endTimeMs must be finite numbers");
     }
@@ -426,21 +542,34 @@ export class LiquiVestContract {
       throw new Error("beneficiaryAddress must resolve to a verification-key credential");
     }
 
-    const { changeAddress } = await this.builder.readPayer(this.wallet);
-    const callerInfo = deserializeAddress(changeAddress);
-    const locker = keyCredentialFromAddress(changeAddress);
+    return { recoveryTimeMs, normalized, beneficiary };
+  }
+
+  private buildStreamOutputPart(
+    params: CreateStreamParams,
+    locker: Credential,
+    callerStakeHash: string | undefined,
+  ): PartEntry {
+    const { recoveryTimeMs, normalized, beneficiary } =
+      this.validateAndNormalizeStreamParams(params);
 
     const preserveStake = params.preserveCallerStake ?? true;
-    const stakeHash = preserveStake
-      ? callerInfo.stakeCredentialHash || undefined
-      : undefined;
+    const stakeHash = preserveStake ? callerStakeHash : undefined;
     const streamAddr = this.getStreamAddress(stakeHash);
+
+    const sortedVesting = sortVestingBundle(
+      normalized.map((a) => ({
+        policyId: a.policyId,
+        assetName: a.assetName,
+        total: a.quantity,
+      })),
+    );
 
     const datum: StreamDatum = {
       schedule: {
         beneficiary,
         locker,
-        vesting: normalized.map((a) => ({ policyId: a.policyId, assetName: a.assetName, total: a.quantity })),
+        vesting: sortedVesting,
         startTime: params.startTimeMs,
         endTime: params.endTimeMs,
         recoveryTime: recoveryTimeMs,
@@ -450,19 +579,81 @@ export class LiquiVestContract {
       buyoutDeadline: null,
     };
 
-    const value = normalized.map((a) => ({
+    const value = sortedVesting.map((a) => ({
       unit: unitOf(a.policyId, a.assetName),
-      quantity: a.quantity.toString(),
+      quantity: a.total.toString(),
     }));
 
+    return output({
+      address: streamAddr,
+      value,
+      datum: { type: "inline", data: streamDatumToData(datum) },
+    });
+  }
+
+  async createStream(params: CreateStreamParams): Promise<BuiltTx> {
+    this.validateAndNormalizeStreamParams(params);
+    const { changeAddress } = await this.builder.readPayer(this.wallet);
+    const callerInfo = deserializeAddress(changeAddress);
+    const locker = keyCredentialFromAddress(changeAddress);
+    const stakeHash = callerInfo.stakeCredentialHash || undefined;
+    const part = this.buildStreamOutputPart(params, locker, stakeHash);
+    return this.builder.build([part], { payer: this.wallet });
+  }
+
+  /**
+   * Creates multiple independent stream UTxOs atomically in a single Cardano
+   * transaction (eUTxO batch payroll).
+   */
+  async createBatchStreams(items: CreateStreamParams[]): Promise<BuiltTx> {
+    if (items.length === 0) {
+      throw new Error("At least one stream item is required for batch payroll");
+    }
+    for (const item of items) {
+      this.validateAndNormalizeStreamParams(item);
+    }
+    const { changeAddress } = await this.builder.readPayer(this.wallet);
+    const callerInfo = deserializeAddress(changeAddress);
+    const locker = keyCredentialFromAddress(changeAddress);
+    const stakeHash = callerInfo.stakeCredentialHash || undefined;
+    const parts = items.map((item) =>
+      this.buildStreamOutputPart(item, locker, stakeHash),
+    );
+    return this.builder.build(parts, { payer: this.wallet });
+  }
+
+  /**
+   * Mints demo native tokens (default: 10,000 tUSDM) directly to the connected
+   * wallet using a one-signature native policy so judges/users can test
+   * multi-asset stablecoin payroll and factoring on Preprod.
+   */
+  async mintDemoToken(params?: {
+    assetName?: string;
+    quantity?: bigint;
+  }): Promise<{ tx: BuiltTx; policyId: string; assetNameHex: string; unit: string }> {
+    const assetName = params?.assetName ?? "tUSDM";
+    const quantity = params?.quantity ?? 10_000n;
+    if (quantity <= 0n) throw new Error("quantity must be > 0");
+    const { changeAddress } = await this.builder.readPayer(this.wallet);
+    const forgingScript = ForgeScript.withOneSignature(changeAddress);
+    const policyId = resolveScriptHash(forgingScript);
+    const assetNameHex = stringToHex(assetName);
+    const unit = `${policyId}${assetNameHex}`;
     const parts: PartEntry[] = [
+      mint.native({
+        script: forgingScript,
+        assets: { [assetNameHex]: quantity },
+      }),
       output({
-        address: streamAddr,
-        value,
-        datum: { type: "inline", data: streamDatumToData(datum) },
+        address: changeAddress,
+        value: [
+          { unit: "lovelace", quantity: "2000000" },
+          { unit, quantity: quantity.toString() },
+        ],
       }),
     ];
-    return this.builder.build(parts, { payer: this.wallet });
+    const tx = await this.builder.build(parts, { payer: this.wallet });
+    return { tx, policyId, assetNameHex, unit };
   }
 
   async claimStream(params: {
@@ -728,13 +919,16 @@ export class LiquiVestContract {
     ];
 
     if (owedAssets.length > 0) {
-      const payoutValue = owedAssets.map((a) => ({
+      let payoutValue = owedAssets.map((a) => ({
         unit: unitOf(a.policyId, a.assetName),
         quantity: (isAdaAsset(a.policyId, a.assetName) && a.owed < MIN_FEE_UTXO_LOVELACE
           ? MIN_FEE_UTXO_LOVELACE
           : a.owed
         ).toString(),
       }));
+      if (!payoutValue.some((a) => a.unit === "lovelace")) {
+        payoutValue = upsertAmount(payoutValue, "lovelace", MIN_FEE_UTXO_LOVELACE);
+      }
       parts.push(
         output({
           address: params.beneficiaryAddress,
