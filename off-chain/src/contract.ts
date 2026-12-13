@@ -842,12 +842,7 @@ export class LiquiVestContract {
     ];
 
     if (owedAssets.length > 0) {
-      if (!params.beneficiaryAddress) {
-        throw new Error(
-          "beneficiaryAddress is required to return vested-but-unclaimed funds on cancel",
-        );
-      }
-      this.addressMatchesCredential(params.beneficiaryAddress, datum.schedule.beneficiary, "beneficiaryAddress");
+      const beneficiaryAddress = this.resolveSellerAddress(datum, params.beneficiaryAddress);
       const ownRefData = mOutputReference(
         params.streamUtxo.input.txHash,
         params.streamUtxo.input.outputIndex,
@@ -861,7 +856,7 @@ export class LiquiVestContract {
       }));
       parts.push(
         output({
-          address: params.beneficiaryAddress,
+          address: beneficiaryAddress,
           value: payoutValue,
           datum: { type: "inline", data: ownRefData },
         }),
@@ -873,15 +868,14 @@ export class LiquiVestContract {
 
   async revokeStream(params: {
     streamUtxo: UTxO;
-    beneficiaryAddress: string;
+    beneficiaryAddress?: string;
     nowMs?: number;
   }): Promise<BuiltTx> {
     const { datum } = this.decodeStreamUtxo(params.streamUtxo);
     if (datum.schedule.locker.kind !== "key") {
       throw new Error("Locker must be a verification key for direct revoke");
     }
-    // Validate beneficiary address matches datum (prevents accidental wrong payout destination)
-    this.addressMatchesCredential(params.beneficiaryAddress, datum.schedule.beneficiary, "beneficiaryAddress");
+    const beneficiaryAddress = this.resolveSellerAddress(datum, params.beneficiaryAddress);
 
     const settingsRef = await this.fetchSettingsRef();
     const now = params.nowMs ?? (await chainTime(this.provider));
@@ -931,7 +925,7 @@ export class LiquiVestContract {
       }
       parts.push(
         output({
-          address: params.beneficiaryAddress,
+          address: beneficiaryAddress,
           value: payoutValue,
           datum: { type: "inline", data: ownRefData },
         }),

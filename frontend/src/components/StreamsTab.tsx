@@ -572,12 +572,11 @@ export function StreamsTab({
                     <div style={{ display: "flex", gap: 8 }}>
                       <button
                         className="lv-btn lv-btn-danger"
-                        disabled={busy || !address}
+                        disabled={busy}
                         onClick={() =>
                           onExecuteTx(tr("Fair Clawback", "Revocación Justa"), () =>
                             contract.revokeStream({
                               streamUtxo: s.utxo,
-                              beneficiaryAddress: address,
                             }),
                           )
                         }

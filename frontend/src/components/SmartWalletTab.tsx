@@ -11,15 +11,15 @@ import type { Lang } from "../i18n.tsx";
 import { cardanoscanBase, fmtAda, shortHash } from "../utils.ts";
 
 type StoredVaultConfig = {
-  seedTxHash: string;
-  seedOutputIndex: number;
+  seedTxHash?: string;
+  seedOutputIndex?: number;
   spendingLimitAda: string;
-  walletConfigPolicyId?: string;
-  walletConfigTokenName?: string;
-  walletConfigAddress?: string;
+  walletConfigPolicyId: string;
+  walletConfigTokenName: string;
+  walletConfigAddress: string;
 };
 
-const STORAGE_KEY = "liquivest_smart_vault_v1";
+const STORAGE_KEY = "liquivest_smart_vault_v2";
 
 type Props = {
   lang: Lang;
@@ -64,7 +64,17 @@ export function SmartWalletTab({
   const [vaultUtxos, setVaultUtxos] = useState<UTxO[]>([]);
 
   const treasury = useMemo(() => {
-    if (!vaultCfg || !wallet || !settingsClient || !pkh) return null;
+    if (
+      !vaultCfg ||
+      !vaultCfg.seedTxHash ||
+      vaultCfg.seedOutputIndex === undefined ||
+      !vaultCfg.walletConfigPolicyId ||
+      !vaultCfg.walletConfigTokenName ||
+      !wallet ||
+      !pkh
+    ) {
+      return null;
+    }
     return new SmartWalletTreasury({
       provider,
       network,
@@ -73,12 +83,12 @@ export function SmartWalletTab({
         txHash: vaultCfg.seedTxHash,
         outputIndex: vaultCfg.seedOutputIndex,
       },
-      settingsPolicy: settingsClient.ref.policyId,
-      settingsTokenName: settingsClient.ref.tokenName,
+      settingsPolicy: vaultCfg.walletConfigPolicyId,
+      settingsTokenName: vaultCfg.walletConfigTokenName,
       admin: { kind: "key", hash: pkh },
       spendingLimitLovelace: BigInt(Math.round((Number(vaultCfg.spendingLimitAda) || 100) * 1_000_000)),
     });
-  }, [vaultCfg, wallet, settingsClient, pkh, provider, network]);
+  }, [vaultCfg, wallet, pkh, provider, network]);
 
   async function refreshVault() {
     if (!treasury) return;
@@ -153,16 +163,41 @@ export function SmartWalletTab({
                   onChange={(e) => setLimitAda(e.target.value)}
                 />
               </div>
-              <div style={{ display: "flex", alignItems: "flex-end", gap: 8 }}>
+              <div style={{ display: "flex", alignItems: "flex-end", gap: 8, flexWrap: "wrap" }}>
+                <button
+                  className="lv-btn lv-btn-secondary"
+                  disabled={busy || Boolean(vaultCfg?.walletConfigPolicyId)}
+                  onClick={async () => {
+                    await onExecuteTx(tr("1a · Init WalletConfig NFT", "1a · Init WalletConfig NFT"), async () => {
+                      const res = await launchWalletConfigSettings({
+                        provider,
+                        wallet,
+                        network,
+                        members: [pkh],
+                        threshold: 1,
+                      });
+                      saveCfg({
+                        walletConfigPolicyId: res.policyId,
+                        walletConfigTokenName: res.tokenName,
+                        walletConfigAddress: res.address,
+                        spendingLimitAda: limitAda,
+                      });
+                      return res.built;
+                    });
+                  }}
+                >
+                  {tr("1a · Init WalletConfig NFT", "1a · Init WalletConfig NFT")}
+                </button>
                 <button
                   className="lv-btn lv-btn-primary"
-                  disabled={busy || !settingsClient}
+                  disabled={busy || !vaultCfg?.walletConfigPolicyId}
                   onClick={async () => {
-                    if (!settingsClient) return;
+                    if (!vaultCfg?.walletConfigPolicyId) return;
                     const utxos = await wallet.getUtxos();
                     if (utxos.length === 0) throw new Error("Wallet has no UTxOs");
                     const seed = utxos[0];
                     const nextCfg: StoredVaultConfig = {
+                      ...vaultCfg,
                       seedTxHash: seed.input.txHash,
                       seedOutputIndex: seed.input.outputIndex,
                       spendingLimitAda: limitAda,
@@ -172,44 +207,19 @@ export function SmartWalletTab({
                       network,
                       wallet,
                       seedUtxo: { txHash: seed.input.txHash, outputIndex: seed.input.outputIndex },
-                      settingsPolicy: settingsClient.ref.policyId,
-                      settingsTokenName: settingsClient.ref.tokenName,
+                      settingsPolicy: vaultCfg.walletConfigPolicyId,
+                      settingsTokenName: vaultCfg.walletConfigTokenName,
                       admin: { kind: "key", hash: pkh },
                       spendingLimitLovelace: BigInt(Math.round((Number(limitAda) || 100) * 1_000_000)),
                     });
                     saveCfg(nextCfg);
-                    await onExecuteTx(tr("Deploy Smart Wallet", "Desplegar Smart Wallet"), () =>
+                    await onExecuteTx(tr("1b · Mint Smart Wallet NFT", "1b · Mintear NFT Smart Wallet"), () =>
                       sw.mintWalletToken(seed, { kind: "key", hash: pkh }),
                     );
                     setTimeout(refreshVault, 3000);
                   }}
                 >
-                  {tr("Mint Smart Wallet NFT", "Mintear NFT de Smart Wallet")}
-                </button>
-                <button
-                  className="lv-btn lv-btn-secondary"
-                  disabled={busy || !vaultCfg}
-                  onClick={async () => {
-                    if (!vaultCfg) return;
-                    await onExecuteTx(tr("Launch Wallet Config", "Lanzar Config"), async () => {
-                      const res = await launchWalletConfigSettings({
-                        provider,
-                        wallet,
-                        network,
-                        members: [pkh],
-                        threshold: 1,
-                      });
-                      saveCfg({
-                        ...vaultCfg,
-                        walletConfigPolicyId: res.policyId,
-                        walletConfigTokenName: res.tokenName,
-                        walletConfigAddress: res.address,
-                      });
-                      return res.built;
-                    });
-                  }}
-                >
-                  {tr("Optional: Init Config NFT", "Opcional: Init Config NFT")}
+                  {tr("1b · Mint Smart Wallet NFT", "1b · Mintear NFT Smart Wallet")}
                 </button>
               </div>
             </div>
@@ -315,14 +325,23 @@ export function SmartWalletTab({
             <div style={{ marginTop: 12 }}>
               <button
                 className="lv-btn lv-btn-primary"
-                disabled={busy || !treasury || !contract || !primaryVaultUtxo}
+                disabled={busy || !treasury || !contract || !primaryVaultUtxo || !vaultCfg}
                 onClick={async () => {
-                  if (!treasury || !contract || !primaryVaultUtxo) return;
+                  if (!treasury || !contract || !primaryVaultUtxo || !vaultCfg) return;
                   const now = Date.now();
-                  await onExecuteTx(tr("Fund Stream from Vault", "Fondear Stream desde Bóveda"), () =>
-                    treasury.createStreamFromSmartWallet({
+                  await onExecuteTx(tr("Fund Stream from Vault", "Fondear Stream desde Bóveda"), async () => {
+                    const cfgUtxos = await provider.fetchAddressUTxOs(
+                      vaultCfg.walletConfigAddress,
+                      `${vaultCfg.walletConfigPolicyId}${vaultCfg.walletConfigTokenName}`,
+                    );
+                    const walletSettingsUtxo = cfgUtxos[0];
+                    if (!walletSettingsUtxo) {
+                      throw new Error("WalletConfig Settings UTxO not indexed yet; wait ~20s and retry.");
+                    }
+                    return treasury.createStreamFromSmartWallet({
                       contract,
                       treasuryUtxo: primaryVaultUtxo,
+                      walletSettingsUtxo,
                       beneficiaryAddress: fundBenAddr.trim() || address,
                       amountLovelace: BigInt(Math.round((Number(fundAda) || 0) * 1_000_000)),
                       startTimeMs: now,
@@ -330,8 +349,8 @@ export function SmartWalletTab({
                       revocable: true,
                       signerKeyHashes: [pkh],
                       preserveTreasuryStake: true,
-                    }),
-                  );
+                    });
+                  });
                   setTimeout(refreshVault, 3000);
                 }}
               >

@@ -23,7 +23,8 @@
 | `Settings` Script Address | `addr_test1wze5adpn50acq4rgar5w3m0cgp4fsqxvlrza8lux2ctwk5cwucdku` |
 | `Settings` Init Tx | `b5a2524aabaabc9af41dffc5a525d6fa56a14fea14606f623fe4f441d63fce17` |
 | `LiquiVest` Stream Script Hash | `a9677cdcc21cde1ecad0c4e00d9bcbb4bc0457e194c0a43b64e261e2` |
-| `LiquiVest` Script Address | *Derived per treasury `StakeCredential`* |
+| `LiquiVest` Script Address (Preprod Treasury) | `addr_test1zz5kwlxucgwdu8k26rzwqrvmew6tcpzhux2vpfpmvn3xrcnd72uyxgprjgc343xxzvvu50e36l7cehj0yh2jkgymyytq244lne` |
+| `LiquiVest` Script Address (Enterprise) | `addr_test1wz5kwlxucgwdu8k26rzwqrvmew6tcpzhux2vpfpmvn3xrcsj2d7mc` |
 | `Smart Wallet` Script Hash | *Derived per treasury `seedUtxo` + `Settings`* |
 | Landing & Financial Simulator | [https://liquivest.orioncrea.com](https://liquivest.orioncrea.com) |
 | Hosted `Preprod` dApp (CIP-30) | [https://liquivest.orioncrea.com/dapp/](https://liquivest.orioncrea.com/dapp/) |

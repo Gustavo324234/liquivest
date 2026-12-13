@@ -63,5 +63,13 @@ export default defineConfig({
       strictRequires: true,
       transformMixedEsModules: true,
     },
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (id.includes("@cardano-sdk") || id.includes("@harmoniclabs")) return "cardano-vendor";
+          if (id.includes("@meshsdk") || id.includes("@contracts-library")) return "mesh-vendor";
+        },
+      },
+    },
   },
 });

@@ -1,9 +1,9 @@
 import type { DecodedStream } from "liquivest-off-chain";
 
 export const SAMPLE_TEST_BENEFICIARIES = [
-  "addr_test1vpz7q8x9k2m4n5p6r7s8t9u0v1w2x3y4z5a6b7c8d9e0fghjklmn",
   "addr_test1vqg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zygxrcya6",
-  "addr_test1vq2p3x4y5z6a7b8c9d0e1f2g3h4j5k6l7m8n9p0q1r2s3t4uvwxz9",
+  "addr_test1vq3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zygswahgq5",
+  "addr_test1vqenxvenxvenxvenxvenxvenxvenxvenxvenxvenxvenxvc9myyf9",
 ];
 
 export function fmtAda(lovelace: bigint, decimals = 2): string {
