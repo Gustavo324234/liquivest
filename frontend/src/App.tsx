@@ -241,13 +241,17 @@ export default function App() {
     try {
       const built = (await buildFn()) as BuiltTx | { tx: BuiltTx };
       const txObj =
-        typeof built === "object" && built !== null && "tx" in built
-          ? built.tx
-          : built;
+        typeof built === "object" &&
+        built !== null &&
+        "tx" in built &&
+        typeof (built as { tx: unknown }).tx === "object"
+          ? (built as { tx: BuiltTx }).tx
+          : (built as BuiltTx);
       const unsignedHex =
         typeof txObj === "string"
           ? txObj
-          : (txObj as unknown as { cbor?: string; toCbor?: () => string }).cbor ??
+          : (txObj as unknown as { tx?: string; cbor?: string; toCbor?: () => string }).tx ??
+            (txObj as unknown as { cbor?: string }).cbor ??
             (txObj as unknown as { toCbor: () => string }).toCbor();
       const signed = await wallet.signTx(unsignedHex, true);
       const txHash = await wallet.submitTx(signed);
