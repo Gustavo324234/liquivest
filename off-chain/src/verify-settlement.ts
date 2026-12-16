@@ -53,7 +53,13 @@ export type VerifySettlementParams = {
   cosignerRole: "locker" | "beneficiary";
   /** Network ID (0 = testnet/preprod, 1 = mainnet) for reconstructing beneficiary address. */
   networkId: 0 | 1;
-  /** Full bech32 locker return address; exact-match required for locker savings. */
+  /**
+   * Full bech32 locker return address; exact-match required for locker savings.
+   * The co-signing client must pass its own locker address. The server must
+   * derive it from the on-chain datum (never trust the request body); this
+   * verifier also rejects any lockerAddress whose payment credential does not
+   * match `datum.schedule.locker`.
+   */
   lockerAddress: string;
   /**
    * Optional script hashes allowed as 0-lovelace `withdraw-0` entries for
@@ -150,6 +156,18 @@ export async function verifySettlementTx(
   const vestingAsset = datum.schedule.vesting[0];
   if (!vestingAsset) {
     throw new SettlementVerificationError("StreamDatum has no vesting asset");
+  }
+
+  // The locker return address must belong to the locker credential in the
+  // on-chain datum; otherwise savings could be routed to an attacker address.
+  const lockerAddressCreds = addressCreds(params.lockerAddress);
+  if (
+    (!lockerAddressCreds.key && !lockerAddressCreds.script) ||
+    !matchesCred(lockerAddressCreds, datum.schedule.locker)
+  ) {
+    throw new SettlementVerificationError(
+      "lockerAddress does not belong to the stream locker",
+    );
   }
 
   const isAda = isAdaAsset(vestingAsset.policyId, vestingAsset.assetName);
@@ -327,18 +345,52 @@ export async function verifySettlementTx(
   } catch {
     throw new SettlementVerificationError("Transaction redeemers could not be decoded");
   }
-  let redeemers: Array<{ index?: number | bigint; data?: { constructor?: number | bigint | string; fields?: { items?: unknown[] } } }>;
+  let redeemers: Array<{
+    purpose?: unknown;
+    index?: number | bigint;
+    data?: { constructor?: number | bigint | string; fields?: { items?: unknown[] } };
+  }>;
   try {
     redeemers = (witnessSet.redeemers()?.toCore() ?? []) as typeof redeemers;
   } catch {
     throw new SettlementVerificationError("Transaction redeemers could not be decoded");
   }
-  const streamInputIndex = inputs.findIndex((r) => refKey(r) === expectedStreamKey);
-  const streamRedeemer = redeemers.find(
-    (r) =>
-      Number(r.index ?? -1) === streamInputIndex &&
-      String(r.data?.constructor) === "9",
+  // Redeemer indices follow the ledger's lexicographic order of inputs
+  // (txId bytes, then output index), not the raw transaction CBOR order.
+  const sortedInputs = [...inputs].sort((a, b) => {
+    const ha = a.txHash.toLowerCase();
+    const hb = b.txHash.toLowerCase();
+    if (ha < hb) return -1;
+    if (ha > hb) return 1;
+    return a.outputIndex - b.outputIndex;
+  });
+  const expectedStreamKeyLower = expectedStreamKey.toLowerCase();
+  const streamInputIndex = sortedInputs.findIndex(
+    (r) => refKey(r).toLowerCase() === expectedStreamKeyLower,
   );
+  if (streamInputIndex < 0) {
+    throw new SettlementVerificationError(
+      "Stream UTxO was not found in the sorted transaction inputs",
+    );
+  }
+  // Only spend redeemers count; a withdrawal/mint redeemer at the same index
+  // must never be accepted as the stream redeemer.
+  const streamRedeemers = redeemers.filter(
+    (r) =>
+      String(r.purpose ?? "").toLowerCase() === "spend" &&
+      Number(r.index ?? -1) === streamInputIndex,
+  );
+  if (streamRedeemers.length !== 1) {
+    throw new SettlementVerificationError(
+      "Transaction must have exactly one spend redeemer for the stream input",
+    );
+  }
+  const streamRedeemer = streamRedeemers[0];
+  if (String(streamRedeemer?.data?.constructor) !== "9") {
+    throw new SettlementVerificationError(
+      "Transaction redeemer is not Constr 9 with the agreed settleAmount",
+    );
+  }
   const streamRedeemerData = streamRedeemer?.data;
   const redeemerField = streamRedeemerData?.fields?.items?.[0] as
     | bigint

@@ -731,6 +731,133 @@ describe("verifySettlementTx (LV-11)", () => {
     ).rejects.toThrow(/redeemer/i);
   });
 
+  it("VF-11: rejects a lockerAddress that does not belong to the stream locker", async () => {
+    const outputs = honestAdaOutputs();
+    outputs[2]!.address = ATTACKER_ADDR;
+    const txCbor = buildRawTxCbor({
+      inputs: [STREAM_REF, LOCKER_FEE_REF],
+      collaterals: [LOCKER_COLLAT_REF],
+      outputs,
+      defaultRedeemerAmount: ADA_SETTLE,
+    });
+
+    await expect(
+      verifySettlementTx({
+        txCbor,
+        streamUtxo: adaStream,
+        settleAmount: ADA_SETTLE,
+        feeCollectorAddress: FEE_ADDR,
+        buyoutFeeBps: BUYOUT_FEE_BPS,
+        cosignerRole: "beneficiary",
+        lockerAddress: ATTACKER_ADDR,
+        networkId: 0,
+        resolve: resolveAll,
+      }),
+    ).rejects.toThrow(/lockerAddress does not belong/i);
+  });
+
+  it("VF-11: accepts a lockerAddress with the locker key and a different stake key when savings go there", async () => {
+    const altStakeAddr = serializeAddressObj(
+      pubKeyAddress(LOCKER_PKH, ATTACKER_PKH),
+      0,
+    );
+    const outputs = honestAdaOutputs();
+    outputs[2]!.address = altStakeAddr;
+    const txCbor = buildRawTxCbor({
+      inputs: [STREAM_REF, LOCKER_FEE_REF],
+      collaterals: [LOCKER_COLLAT_REF],
+      outputs,
+      defaultRedeemerAmount: ADA_SETTLE,
+    });
+
+    const verified = await verifySettlementTx({
+      txCbor,
+      streamUtxo: adaStream,
+      settleAmount: ADA_SETTLE,
+      feeCollectorAddress: FEE_ADDR,
+      buyoutFeeBps: BUYOUT_FEE_BPS,
+      cosignerRole: "beneficiary",
+      lockerAddress: altStakeAddr,
+      networkId: 0,
+      resolve: resolveAll,
+    });
+    expect(verified.lockerSavings).toBe(ADA_SAVINGS);
+  });
+
+  it("VF-11: rejects a malformed lockerAddress", async () => {
+    const txCbor = buildRawTxCbor({
+      inputs: [STREAM_REF, LOCKER_FEE_REF],
+      collaterals: [LOCKER_COLLAT_REF],
+      outputs: honestAdaOutputs(),
+      defaultRedeemerAmount: ADA_SETTLE,
+    });
+
+    await expect(
+      verifySettlementTx({
+        txCbor,
+        streamUtxo: adaStream,
+        settleAmount: ADA_SETTLE,
+        feeCollectorAddress: FEE_ADDR,
+        buyoutFeeBps: BUYOUT_FEE_BPS,
+        cosignerRole: "beneficiary",
+        lockerAddress: "not-a-bech32-address",
+        networkId: 0,
+        resolve: resolveAll,
+      }),
+    ).rejects.toThrow(/lockerAddress/i);
+  });
+
+  it("VF-12: rejects a withdrawal Constr-9 redeemer masquerading as the stream redeemer", async () => {
+    const rewardAddr = serializeRewardAddress(OTHER_SCRIPT_HASH, true, 0);
+    const txCbor = buildRawTxCbor({
+      inputs: [STREAM_REF, LOCKER_FEE_REF],
+      collaterals: [LOCKER_COLLAT_REF],
+      outputs: honestAdaOutputs(),
+      withdrawals: [{ stakeAddress: rewardAddr, quantity: 0n }],
+      redeemers: [
+        { purpose: "withdrawal", index: 0, settleAmount: ADA_SETTLE },
+        { purpose: "spend", index: 0, settleAmount: ADA_SETTLE - 1n },
+      ],
+    });
+
+    await expect(
+      verifySettlementTx({
+        txCbor,
+        streamUtxo: adaStream,
+        settleAmount: ADA_SETTLE,
+        feeCollectorAddress: FEE_ADDR,
+        buyoutFeeBps: BUYOUT_FEE_BPS,
+        cosignerRole: "beneficiary",
+        lockerAddress: LOCKER_ADDR,
+        networkId: 0,
+        allowAuthorizedScriptWithdrawals: [OTHER_SCRIPT_HASH],
+        resolve: resolveAll,
+      }),
+    ).rejects.toThrow(/redeemer/i);
+  });
+
+  it("VF-12: accepts an honest tx whose inputs are not in lexicographic order", async () => {
+    const txCbor = buildRawTxCbor({
+      inputs: [LOCKER_FEE_REF, STREAM_REF],
+      collaterals: [LOCKER_COLLAT_REF],
+      outputs: honestAdaOutputs(),
+      defaultRedeemerAmount: ADA_SETTLE,
+    });
+
+    const verified = await verifySettlementTx({
+      txCbor,
+      streamUtxo: adaStream,
+      settleAmount: ADA_SETTLE,
+      feeCollectorAddress: FEE_ADDR,
+      buyoutFeeBps: BUYOUT_FEE_BPS,
+      cosignerRole: "beneficiary",
+      lockerAddress: LOCKER_ADDR,
+      networkId: 0,
+      resolve: resolveAll,
+    });
+    expect(verified.lockerSavings).toBe(ADA_SAVINGS);
+  });
+
   it("Mutation 14: rejects a continuation output back to the stream script", async () => {
     const outputs = honestAdaOutputs();
     outputs.push({ address: STREAM_ADDR, coin: 2_000_000n });

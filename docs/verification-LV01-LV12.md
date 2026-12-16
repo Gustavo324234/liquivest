@@ -213,3 +213,120 @@ Aceptación: en Linux (o WSL) `just build` termina sin error; en Windows sigue f
 - Contenido de `contract.integration.test.ts` y `treasury.integration.test.ts`.
 - `cli.ts` (comando `deploy-ref-script`) y los 7 tests de `strict-provider.test.ts` más allá de que pasan.
 - Que `strictUtxoReads` se comporte igual sobre Koios/Blockfrost reales que con los mocks: solo se comprobó que `@meshsdk/provider` expone `_axiosInstance`, que es lo que el módulo necesita.
+
+
+---
+
+# Segunda ronda (2026-12-16): revisión de VF-01..VF-10 y preparación de LV-13..LV-16
+
+## 3. Resultado de la revisión
+
+| Ticket | Estado | Evidencia |
+|---|---|---|
+| VF-01 | OK | Rama `mainnet-prep`, 5 commits nuevos, `git status` vacío, `.gitattributes` presente |
+| VF-02 | OK | Cola de promesas por instancia en `strictUtxoReads`, 10 tests (incl. 50 llamadas alternadas OK/500) |
+| VF-03 | OK | `lockerAddress` obligatorio, salida de ahorro ADA y token, tests en `contract.test.ts` |
+| VF-04 | Parcial | Funciona, pero tiene un hueco nuevo (VF-11) y un endurecimiento pendiente (VF-12) |
+| VF-05 | No verificado | Controles honestos y regex nueva presentes en el código; los tests de integración siguen `skipped` aquí. No se ejecutaron en esta revisión (no hay Yaci activo y `devnet` reescribe `.env`) |
+| VF-06 | OK | Guardas de mainnet en `launchSettings` y `launchWalletConfigSettings`, con tests |
+| VF-07 | OK | `recipientAddress` obligatorio y distinto del pagador en mainnet; fallback con `console.warn` |
+| VF-08 | Pendiente (decisión) | Sin nota en `spec/liquivest.md` |
+| VF-09 | OK | README con 10 redeemers, 96 tests, 59 tests off-chain, hash `03626afc…` y nota pre-redeploy |
+| VF-10 | OK | `build-frontend` con variantes `[windows]` y `[unix]` (no probado en Linux) |
+
+Reejecutado: `aiken fmt --check` limpio, `aiken check` con 96 tests en verde, `tsc` limpio, `vitest` con 59 pasados y 3 omitidos. El validador no cambió desde el commit `d014246`.
+
+---
+
+## VF-11 (P0) `verifySettlementTx` no ata `lockerAddress` al locker del datum
+
+Archivo: `off-chain/src/verify-settlement.ts` (+ `verify-settlement.test.ts`).
+
+Problema: `lockerAddress` solo se usa para filtrar salidas; nunca se comprueba que su credencial de pago sea `datum.schedule.locker`. Si quien arma la transacción (o la API del servidor) aporta un `lockerAddress` propio, el ahorro puede pagarse a esa dirección y la verificación pasa, aunque el locker no reciba nada.
+
+Cambios:
+1. Tras decodificar el datum, calcular `addressCreds(params.lockerAddress)` y exigir `matchesCred(creds, datum.schedule.locker)`. Si no coincide, lanzar `SettlementVerificationError("lockerAddress does not belong to the stream locker")`.
+2. Si `params.lockerAddress` no es un bech32 válido, lanzar el mismo tipo de error.
+3. Documentar en el JSDoc del parámetro que el cliente del co-firmante debe pasar su propia dirección, y que el servidor debe validarla contra el datum on-chain (nunca confiar en el cuerpo de la petición).
+
+Tests nuevos:
+- `lockerAddress` de una clave distinta a la del locker, con el ahorro pagado a esa dirección: se rechaza (hoy pasaría).
+- `lockerAddress` con la clave del locker y una stake key distinta: se acepta si el ahorro va exactamente a esa dirección.
+- `lockerAddress` malformado: se rechaza.
+
+Aceptación: `npx vitest run src/verify-settlement.test.ts` en verde con al menos 21 tests; `npx tsc --noEmit` limpio.
+
+Estado (2026-12-16): cerrado. `lockerAddress` se valida contra `datum.schedule.locker`; dirección malformada rechazada; JSDoc actualizado; 3 tests nuevos.
+
+---
+
+## VF-12 (P1) Fijar el propósito del redeemer en `verifySettlementTx`
+
+Archivo: `off-chain/src/verify-settlement.ts`.
+
+Problema: el redeemer se busca por `index` y constructor `9`, sin comprobar que sea de tipo spend. Con `allowAuthorizedScriptWithdrawals` activo, un redeemer de `withdraw` con el mismo índice y `Constr 9` puede hacerse pasar por el del stream.
+
+Cambios:
+1. Filtrar los redeemers por propósito spend (en el core del SDK es el campo `purpose`; comprobar su valor real en un test y no suponerlo).
+2. Calcular `streamInputIndex` sobre los inputs ordenados lexicográficamente por `(txId, index)`, que es el orden que usa el ledger para el índice del redeemer.
+3. Exigir exactamente un redeemer de spend para ese índice.
+
+Tests nuevos: tx con withdraw-0 permitido cuyo redeemer es `Constr 9` en el mismo índice y el stream gastado con otro redeemer: se rechaza. Tx honesta con inputs en orden distinto al lexicográfico: se acepta.
+
+Estado (2026-12-16): cerrado. Se filtra `purpose === "spend"`, el índice se calcula sobre inputs ordenados por `(txId, index)`, y se exige exactamente un redeemer de spend para ese índice; 2 tests nuevos. Archivo en verde con 23 tests y `tsc` limpio.
+
+---
+
+## VF-13 (P2) Ejecutar y adjuntar evidencia de LV-12
+
+Lo hace una persona. Respaldar `.env`, ejecutar `just docker-up` (el script `devnet/scripts/set-env.mjs` escribe las URLs de Yaci en `../.env`), correr `cd off-chain && npx vitest run src/contract.integration.test.ts src/treasury.integration.test.ts src/attack.integration.test.ts`, guardar la salida en `docs/lv12-evidence.txt`, `just -f devnet/Justfile clean` y restaurar `.env`.
+
+---
+
+# Addendum para los ejecutores de LV-13..LV-16
+
+Rama de partida: `mainnet-prep`. Estas notas complementan los criterios de `mainnet-tickets.md`; en caso de conflicto, mandan estas.
+
+## Para todos (M3)
+
+- Importar del SDK (`off-chain/src/index.ts`): `buildSignedRequest`, `parseSignedRequestMessage`, `verifySignedRequestPayload`, `canonicalJson`, `strictUtxoReads`, `ProviderError`, `verifySettlementTx`, `SettlementVerificationError`. No reimplementar ninguna.
+- `strictUtxoReads` serializa las llamadas por instancia. En el servidor, crear una instancia por red y no compartirla entre cadenas; para el indexador usar `fetch` directo con comprobación explícita de `response.ok`.
+- Ninguna API key, mnemónico ni `.env` se registra en logs ni se devuelve en respuestas.
+
+## LV-13
+
+- `node:sqlite`: `import { DatabaseSync } from "node:sqlite"`; API síncrona (`db.exec`, `db.prepare(sql).run/get/all`). Requiere Node >= 22.13 sin flags; en Node 24 imprime `ExperimentalWarning` (arrancar con `--disable-warning=ExperimentalWarning` o documentarlo).
+- `PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON;`.
+- `used_nonces(network TEXT, signer TEXT, nonce TEXT, expires_at INTEGER, PRIMARY KEY(network, signer, nonce))`. Consumir el nonce con un `INSERT` que falle por clave duplicada, nunca con `SELECT` y luego `INSERT`.
+- `config.ts` valida al arrancar y aborta si falta una variable obligatoria; el perfil `mainnet` nunca lee `LIQUIVEST_DEMO_MNEMONIC`.
+
+## LV-14
+
+- La whitelist del proxy lista rutas exactas (método + patrón), no prefijos. Rechazar con 404 todo lo demás, y con 413 cualquier body > 512 KB.
+- El indexador devuelve 502/503 si cualquier página upstream falla; nunca devuelve resultados parciales como 200.
+- Límite máximo de páginas por consulta para evitar bucles infinitos.
+
+## LV-15
+
+- Formato del mensaje firmado: el que ya define `signed-request.ts` (acción, red, timestamp, nonce, hash del body canónico). Validar además en el servidor: acción dentro de una lista permitida, red igual a la de la ruta, nonce hexadecimal de 16 a 64 caracteres, timestamp dentro de 5 minutos.
+- El firmante se resuelve desde el datum on-chain del stream (`schedule.locker` o `schedule.beneficiary`), nunca desde el body. 401 si la firma es inválida, expirada o el nonce ya se usó; 403 si firma una wallet que no es parte del stream.
+- Llamada a `verifySettlementTx`:
+  - `streamUtxo`: resuelto en cadena por outRef.
+  - `feeCollectorAddress` y `buyoutFeeBps`: leídos del Settings on-chain, nunca del body.
+  - `networkId`: de la configuración de la ruta.
+  - `lockerAddress`: del body, pero el servidor debe comprobar antes que su credencial de pago coincide con `schedule.locker` (tras VF-11 lo hace también el verificador).
+  - `cosignerRole`: la contraparte de quien propone.
+- La verificación del servidor es defensa en profundidad. Dejar escrito en el código y en el README del servidor que el cliente del co-firmante debe volver a ejecutar `verifySettlementTx` localmente antes de firmar (se implementa en LV-18).
+- Límites: tamaño máximo del CBOR (64 KB), número de settlements abiertos por wallet y por stream, y 429 al excederlos.
+
+## LV-16
+
+- La contraparte demo debe llamar a `verifySettlementTx` con sus propios datos antes de firmar cualquier transacción.
+- El lock de concurrencia y la reserva de UTxOs en vuelo se guardan en SQLite, no en memoria, para sobrevivir a reinicios.
+- `server.test.ts` usa providers simulados (sin Yaci). Incluir: replay de nonce, firma de wallet ajena, CBOR con `lockerAddress` ajeno (caso VF-11), CBOR con redeemer distinto (VF-12), proxy fuera de whitelist, demo en mainnet con 404 y tope diario.
+
+## Orden recomendado
+
+1. Cerrar VF-11 y VF-12 y mergear a `mainnet-prep`.
+2. Ejecutar LV-13, luego LV-14 y LV-15 en paralelo, y LV-16 al final.
+3. VF-08 (decisión de Settings) y VF-13 (evidencia de LV-12) pueden ir en paralelo, pero deben estar cerrados antes de LV-20.
