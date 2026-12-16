@@ -1,109 +1,142 @@
-import { BlockfrostProvider, KoiosProvider } from "@meshsdk/core";
-import type { GiftCardProvider } from "liquivest-off-chain";
+import { BlockfrostProvider, KoiosProvider, type UTxO } from "@meshsdk/core";
+import { strictUtxoReads, type GiftCardProvider } from "liquivest-off-chain";
 
-// Mesh SDK types Koios constructor as (network, token), but runtime also supports (baseUrl, token).
-const KoiosProviderAny = KoiosProvider as unknown as new (
-  baseUrlOrNetwork: string,
-  token?: string,
-) => KoiosProvider;
+export type FrontendNetwork = "preprod" | "mainnet";
+export type ProviderKind = "blockfrost" | "koios";
 
 export type ProviderInfo = {
   provider: GiftCardProvider;
   label: string;
-  network: "preprod" | "preview" | "mainnet";
+  network: FrontendNetwork;
   marketplaceApiUrl?: string;
 };
 
-export function createFrontendProvider(): ProviderInfo {
-  const env = import.meta.env as Record<string, string | undefined>;
-  const network = (env.VITE_CARDANO_NETWORK ||
-    "preprod") as "preprod" | "preview" | "mainnet";
-  const koiosNetwork = network === "mainnet" ? "api" : network;
+function readEnv(): Record<string, string | undefined> {
+  return import.meta.env as Record<string, string | undefined>;
+}
 
-  const demeterKey = (env.VITE_DEMETER_API_KEY || "").trim();
-  const demeterCustomUrl = (env.VITE_DEMETER_BLOCKFROST_URL || "")
-    .trim()
-    .replace(/\/+$/, "");
-  if (demeterKey) {
-    const url = demeterCustomUrl || `https://${demeterKey}.cardano-${network}.blockfrost-m1.demeter.run/api/v0`;
-    const bf = new BlockfrostProvider(url);
-    if (demeterCustomUrl) {
-      const p = bf as unknown as {
-        _axiosInstance?: { defaults?: { headers?: Record<string, unknown> & { common?: Record<string, unknown> } } };
+function defaultApiBase(): string {
+  const configured = (readEnv().VITE_API_BASE_URL || "").trim().replace(/\/+$/, "");
+  if (configured) return configured;
+  if (typeof window !== "undefined" && window.location?.origin) {
+    return window.location.origin;
+  }
+  return "";
+}
+
+function marketplaceUrl(): string | undefined {
+  const raw = (readEnv().VITE_MARKETPLACE_API_URL || "").trim().replace(/\/+$/, "");
+  return raw || undefined;
+}
+
+/**
+ * Detect which indexer the backend proxy exposes for this network.
+ * The Koios proxy accepts `GET /tip`; the Blockfrost allow-list rejects it
+ * with 404, so a successful response means the backend is Koios-backed.
+ */
+export async function detectProviderKind(
+  network: FrontendNetwork,
+  apiBase: string = defaultApiBase(),
+): Promise<ProviderKind> {
+  try {
+    const res = await fetch(`${apiBase}/api/provider/${network}/tip`, {
+      headers: { accept: "application/json" },
+    });
+    if (res.ok) return "koios";
+  } catch {
+    // Fall through to Blockfrost; calls will surface a clear error if down.
+  }
+  return "blockfrost";
+}
+
+/**
+ * Create a browser chain provider that sends every request through the
+ * backend proxy at `/api/provider/:network`. No API keys exist in the client.
+ */
+export function createFrontendProvider(
+  network: FrontendNetwork,
+  kind: ProviderKind = "blockfrost",
+  apiBase: string = defaultApiBase(),
+): ProviderInfo {
+  const baseUrl = `${apiBase}/api/provider/${network}`;
+
+  if (kind === "koios") {
+    const provider = new KoiosProvider(baseUrl);
+    // Mesh sets `Authorization: Bearer undefined` when no token is passed.
+    const axios = (provider as unknown as {
+      _axiosInstance?: {
+        defaults?: { headers?: Record<string, unknown> & { common?: Record<string, unknown> } };
       };
-      const headers = p._axiosInstance?.defaults?.headers;
-      if (headers) {
-        headers["dmtr-api-key"] = demeterKey;
-        headers["project_id"] = demeterKey;
-        if (headers.common) {
-          headers.common["dmtr-api-key"] = demeterKey;
-          headers.common["project_id"] = demeterKey;
-        }
+    })._axiosInstance;
+    const headers = axios?.defaults?.headers;
+    if (headers) {
+      delete headers.Authorization;
+      delete headers.authorization;
+      if (headers.common) {
+        delete headers.common.Authorization;
+        delete headers.common.authorization;
       }
     }
-    const marketplaceApiUrl = (env.VITE_MARKETPLACE_API_URL || "").trim().replace(/\/+$/, "");
     return {
-      provider: bf,
-      label: `Demeter Blockfrost (${network})`,
+      provider: strictUtxoReads(provider) as unknown as GiftCardProvider,
+      label: `Proxy · Koios (${network})`,
       network,
-      marketplaceApiUrl: marketplaceApiUrl || undefined,
+      marketplaceApiUrl: marketplaceUrl(),
     };
   }
 
-  const bfKey = (env.VITE_BLOCKFROST_API_KEY || "").trim();
-  if (bfKey) {
-    const marketplaceApiUrl = (env.VITE_MARKETPLACE_API_URL || "").trim().replace(/\/+$/, "");
-    return {
-      provider: new BlockfrostProvider(bfKey),
-      label: `Blockfrost (${network})`,
-      network,
-      marketplaceApiUrl: marketplaceApiUrl || undefined,
-    };
-  }
-
-  const koiosKey = (env.VITE_KOIOS_API_KEY || "").trim();
-
-  // Browser dev: avoid Koios CORS by calling same-origin Vite proxy paths.
-  if (typeof window !== "undefined" && (import.meta.env.DEV || env.VITE_USE_KOIOS_PROXY === "true")) {
-    const proxyPath =
-      network === "mainnet"
-        ? "/koios-mainnet/api/v1"
-        : network === "preview"
-          ? "/koios-preview/api/v1"
-          : "/koios-preprod/api/v1";
-    const baseUrl = `${window.location.origin}${proxyPath}`;
-    const provider = koiosKey
-      ? new KoiosProviderAny(baseUrl, koiosKey)
-      : new KoiosProviderAny(baseUrl);
-    if (!koiosKey) {
-      // MeshJS KoiosProvider(baseUrl) sets `Authorization: Bearer undefined` when no token is passed.
-      const p = provider as unknown as {
-        _axiosInstance?: { defaults?: { headers?: Record<string, unknown> & { common?: Record<string, unknown> } } };
-      };
-      const headers = p._axiosInstance?.defaults?.headers;
-      if (headers) {
-        delete headers.Authorization;
-        delete headers.authorization;
-        if (headers.common) {
-          delete headers.common.Authorization;
-          delete headers.common.authorization;
-        }
-      }
-    }
-    const marketplaceApiUrl = (env.VITE_MARKETPLACE_API_URL || "").trim().replace(/\/+$/, "");
-    return {
-      provider,
-      label: `Koios via Vite proxy (${network})`,
-      network,
-      marketplaceApiUrl: marketplaceApiUrl || undefined,
-    };
-  }
-
-  const marketplaceApiUrl = (env.VITE_MARKETPLACE_API_URL || env.MARKETPLACE_API_URL || "").trim().replace(/\/+$/, "");
+  const provider = new BlockfrostProvider(baseUrl);
   return {
-    provider: koiosKey ? new KoiosProvider(koiosNetwork, koiosKey) : new KoiosProvider(koiosNetwork),
-    label: `Koios (${network})`,
+    provider: strictUtxoReads(provider) as unknown as GiftCardProvider,
+    label: `Proxy · Blockfrost (${network})`,
     network,
-    marketplaceApiUrl: marketplaceApiUrl || undefined,
+    marketplaceApiUrl: marketplaceUrl(),
   };
+}
+
+/** Detect the backend indexer kind and build the matching proxy provider. */
+export async function createBackendProvider(
+  network: FrontendNetwork,
+  apiBase: string = defaultApiBase(),
+): Promise<ProviderInfo> {
+  const kind = await detectProviderKind(network, apiBase);
+  return createFrontendProvider(network, kind, apiBase);
+}
+
+/**
+ * Fetch every live stream UTxO from `GET /api/streams/:network`.
+ * The backend never returns a partial list; any upstream failure is an error.
+ */
+export async function fetchBackendStreams(
+  network: FrontendNetwork,
+  apiBase: string = defaultApiBase(),
+): Promise<UTxO[]> {
+  let res: Response;
+  try {
+    res = await fetch(`${apiBase}/api/streams/${network}`, {
+      headers: { accept: "application/json" },
+    });
+  } catch (err) {
+    throw new Error(
+      `Stream indexer request failed: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  let body: unknown;
+  try {
+    body = await res.json();
+  } catch {
+    throw new Error(`Stream indexer returned invalid JSON (HTTP ${res.status})`);
+  }
+  if (!res.ok) {
+    const error =
+      body && typeof body === "object" && "error" in body
+        ? String((body as { error: unknown }).error)
+        : `HTTP ${res.status}`;
+    throw new Error(`Stream indexer failed: ${error}`);
+  }
+  const streams = (body as { streams?: unknown }).streams;
+  if (!Array.isArray(streams)) {
+    throw new Error("Stream indexer returned an unexpected response");
+  }
+  return streams as UTxO[];
 }

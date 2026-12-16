@@ -35,23 +35,12 @@ export default defineConfig({
   },
   server: {
     proxy: {
-      "/koios-preprod": {
-        target: "https://preprod.koios.rest",
-        changeOrigin: true,
-        secure: true,
-        rewrite: (path) => path.replace(/^\/koios-preprod/, ""),
-      },
-      "/koios-preview": {
-        target: "https://preview.koios.rest",
-        changeOrigin: true,
-        secure: true,
-        rewrite: (path) => path.replace(/^\/koios-preview/, ""),
-      },
-      "/koios-mainnet": {
-        target: "https://api.koios.rest",
-        changeOrigin: true,
-        secure: true,
-        rewrite: (path) => path.replace(/^\/koios-mainnet/, ""),
+      // LV-17: the browser talks only to the LiquiVest backend proxy.
+      // Start the server with `just build-server` / `just test-server` setup
+      // (default LIQUIVEST_PORT=8787).
+      "/api": {
+        target: "http://127.0.0.1:8787",
+        changeOrigin: false,
       },
     },
   },

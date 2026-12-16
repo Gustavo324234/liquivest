@@ -4,12 +4,16 @@ import {
   type DecodedStream,
   LiquiVestContract,
   PREPROD_DEFAULT_DEPLOYMENT,
-  PREPROD_DEFAULT_TREASURY_STAKE_HASH,
   ProtocolSettings,
   type SettingsDeployment,
   type SettingsState,
 } from "liquivest-off-chain";
-import { createFrontendProvider } from "./provider.ts";
+import {
+  createBackendProvider,
+  fetchBackendStreams,
+  type ProviderInfo,
+} from "./provider.ts";
+import { wrapWalletLiveUtxos } from "./live-utxos.ts";
 import { useI18n } from "./i18n.tsx";
 import {
   calcImpliedYield,
@@ -28,6 +32,23 @@ import { SmartWalletTab } from "./components/SmartWalletTab.tsx";
 import { GovernanceTab } from "./components/GovernanceTab.tsx";
 
 type TabId = "streams" | "market" | "create" | "vault" | "governance";
+type SelectedNetwork = "preprod" | "mainnet";
+
+function initialNetwork(): SelectedNetwork {
+  const env = import.meta.env as Record<string, string | undefined>;
+  return env.VITE_CARDANO_NETWORK === "mainnet" ? "mainnet" : "preprod";
+}
+
+function loadDeployment(network: SelectedNetwork): SettingsDeployment | null {
+  const key = `liquivest_settings_deployment_${network}`;
+  try {
+    const saved = localStorage.getItem(key);
+    if (saved) return JSON.parse(saved) as SettingsDeployment;
+  } catch {
+    // Ignore malformed local storage and fall back to the default deployment.
+  }
+  return network === "preprod" ? PREPROD_DEFAULT_DEPLOYMENT : null;
+}
 
 function initialTabFromHash(): TabId {
   if (typeof window !== "undefined") {
@@ -44,10 +65,34 @@ export default function App() {
   const { lang, setLang, t } = useI18n();
   const tr = (en: string, es: string) => (lang === "es" ? es : en);
 
-  const { provider, label: providerLabel, network } = useMemo(
-    () => createFrontendProvider(),
-    [],
-  );
+  // LV-17: explicit network selector. Mainnet = networkId 1, Preprod = 0.
+  const [network, setNetwork] = useState<SelectedNetwork>(initialNetwork);
+  const expectedNetworkId = network === "mainnet" ? 1 : 0;
+  const [providerInfo, setProviderInfo] = useState<ProviderInfo | null>(null);
+  const provider = providerInfo?.provider ?? null;
+  const providerLabel = providerInfo?.label ?? `${network} (connecting...)`;
+
+  useEffect(() => {
+    let cancelled = false;
+    setProviderInfo(null);
+    createBackendProvider(network)
+      .then((info) => {
+        if (!cancelled) setProviderInfo(info);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setStatusKind("error");
+        setStatusMsg(
+          tr(
+            `Backend provider unavailable on ${network}: ${err instanceof Error ? err.message : String(err)}`,
+            `Proveedor del backend no disponible en ${network}: ${err instanceof Error ? err.message : String(err)}`,
+          ),
+        );
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [network]);
 
   const [activeTab, setActiveTab] = useState<TabId>(initialTabFromHash);
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -55,25 +100,52 @@ export default function App() {
   // Wallet state
   const [walletNames, setWalletNames] = useState<string[]>([]);
   const [selectedWallet, setSelectedWallet] = useState("eternl");
-  const [wallet, setWallet] = useState<BrowserWallet | null>(null);
+  const [rawWallet, setRawWallet] = useState<BrowserWallet | null>(null);
+  const wallet = useMemo(
+    () =>
+      rawWallet && provider
+        ? wrapWalletLiveUtxos(rawWallet, { provider })
+        : rawWallet,
+    [rawWallet, provider],
+  );
+  const [walletNetworkOk, setWalletNetworkOk] = useState(true);
   const [address, setAddress] = useState("");
   const [pkh, setPkh] = useState("");
   const [stakeHash, setStakeHash] = useState("");
-  const [networkOk, setNetworkOk] = useState(true);
   const [walletAssets, setWalletAssets] = useState<WalletAssetOption[]>([]);
 
-  // Protocol state (scoped per network so devnet deployments never overwrite Preprod)
+  useEffect(() => {
+    if (!rawWallet) {
+      setWalletNetworkOk(true);
+      return;
+    }
+    let cancelled = false;
+    rawWallet
+      .getNetworkId()
+      .then((id) => {
+        if (!cancelled) setWalletNetworkOk(id === expectedNetworkId);
+      })
+      .catch(() => {
+        if (!cancelled) setWalletNetworkOk(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [rawWallet, expectedNetworkId]);
+
+  // Protocol state (scoped per network so Mainnet and Preprod never mix)
   const deploymentStorageKey = `liquivest_settings_deployment_${network}`;
-  const [deployment, setDeployment] = useState<SettingsDeployment | null>(() => {
-    const saved = localStorage.getItem(deploymentStorageKey);
-    return saved
-      ? (JSON.parse(saved) as SettingsDeployment)
-      : network === "preprod"
-        ? PREPROD_DEFAULT_DEPLOYMENT
-        : null;
-  });
+  const [deployment, setDeployment] = useState<SettingsDeployment | null>(() =>
+    loadDeployment(initialNetwork()),
+  );
   const [settingsState, setSettingsState] = useState<SettingsState | null>(null);
   const [streams, setStreams] = useState<DecodedStream[]>([]);
+
+  useEffect(() => {
+    setDeployment(loadDeployment(network));
+    setSettingsState(null);
+    setStreams([]);
+  }, [network]);
 
   // UI feedback
   const [busy, setBusy] = useState(false);
@@ -114,7 +186,7 @@ export default function App() {
   );
 
   const contract = useMemo(() => {
-    if (!deployment) return null;
+    if (!deployment || !provider) return null;
     const w = wallet ?? readonlyWallet;
     const settings = new ProtocolSettings({
       provider,
@@ -131,7 +203,7 @@ export default function App() {
   }, [wallet, readonlyWallet, deployment, provider, network]);
 
   const settingsClient = useMemo(() => {
-    if (!deployment) return null;
+    if (!deployment || !provider) return null;
     return new ProtocolSettings({
       provider,
       wallet: wallet ?? readonlyWallet,
@@ -173,42 +245,41 @@ export default function App() {
 
   const refreshData = useCallback(async () => {
     if (!contract || !settingsClient) return;
-    let authErr: string | null = null;
+    let providerErr: string | null = null;
     try {
       const s = await settingsClient.read();
       setSettingsState(s);
     } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
-      if (/401|403|unauthorized|forbidden|invalid.*key/i.test(msg)) {
-        authErr = msg;
-      }
+      providerErr = e instanceof Error ? e.message : String(e);
     }
     try {
-      const extraStakes = [
-        stakeHash,
-        network === "preprod" ? PREPROD_DEFAULT_TREASURY_STAKE_HASH : "",
-      ].filter((v, i, a): v is string => Boolean(v) && a.indexOf(v) === i);
-      const discovered = await contract.fetchGlobalStreams(extraStakes);
+      const utxos = await fetchBackendStreams(network);
+      const discovered: DecodedStream[] = [];
+      for (const utxo of utxos) {
+        if (!utxo.output.plutusData) continue;
+        try {
+          discovered.push(contract.decodeStreamUtxo(utxo));
+        } catch {
+          // Ignore non-stream UTxOs
+        }
+      }
       setStreams(discovered);
     } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
-      if (/401|403|unauthorized|forbidden|invalid.*key/i.test(msg)) {
-        authErr = msg;
-      }
+      providerErr = e instanceof Error ? e.message : String(e);
     }
-    if (authErr) {
+    if (providerErr) {
       setStatusKind("error");
       setStatusMsg(
         tr(
-          `Provider authentication error (${providerLabel}): check your API key or network in frontend/.env.local.`,
-          `Error de autenticación del proveedor (${providerLabel}): revisá tu API key o red en frontend/.env.local.`,
+          `Chain provider error (${network}): ${providerErr}`,
+          `Error del proveedor de cadena (${network}): ${providerErr}`,
         ),
       );
     }
     if (wallet) {
       refreshWalletAssets(wallet);
     }
-  }, [contract, settingsClient, stakeHash, network, wallet, providerLabel, refreshWalletAssets]);
+  }, [contract, settingsClient, network, wallet, refreshWalletAssets]);
 
   useEffect(() => {
     refreshData();
@@ -221,19 +292,27 @@ export default function App() {
     try {
       const bw = await BrowserWallet.enable(selectedWallet);
       const netId = await bw.getNetworkId();
-      setNetworkOk(netId === 0);
+      const ok = netId === expectedNetworkId;
+      setWalletNetworkOk(ok);
       const addr = await bw.getChangeAddress();
       const info = deserializeAddress(addr);
-      setWallet(bw);
+      setRawWallet(bw);
       setAddress(addr);
       setPkh(info.pubKeyHash);
       setStakeHash(info.stakeCredentialHash);
-      await refreshWalletAssets(bw);
-      setStatusKind(netId === 0 ? "success" : "error");
+      await refreshWalletAssets(provider ? wrapWalletLiveUtxos(bw, { provider }) : bw);
+      const networkName = network === "mainnet" ? "Mainnet" : "Preprod Sandbox";
+      setStatusKind(ok ? "success" : "error");
       setStatusMsg(
-        netId === 0
-          ? tr(`Connected ${selectedWallet} on Preprod`, `Conectada ${selectedWallet} en Preprod`)
-          : tr("Warning: Wallet is not on Preprod (networkId 0)", "Atención: la wallet no está en Preprod"),
+        ok
+          ? tr(
+              `Connected ${selectedWallet} on ${networkName}`,
+              `Conectada ${selectedWallet} en ${networkName}`,
+            )
+          : tr(
+              `Wallet network mismatch: switch ${selectedWallet} to ${networkName} (networkId ${expectedNetworkId}).`,
+              `Red incorrecta: cambiá ${selectedWallet} a ${networkName} (networkId ${expectedNetworkId}).`,
+            ),
       );
     } catch (e) {
       setStatusKind("error");
@@ -244,14 +323,30 @@ export default function App() {
   }
 
   function disconnectWallet() {
-    setWallet(null);
+    setRawWallet(null);
     setAddress("");
     setPkh("");
     setStakeHash("");
-    setNetworkOk(true);
+    setWalletNetworkOk(true);
     setWalletAssets([]);
     setStatusKind("info");
     setStatusMsg(tr("Wallet disconnected.", "Wallet desconectada."));
+  }
+
+  function switchNetwork(next: SelectedNetwork) {
+    if (next === network) return;
+    setNetwork(next);
+    setLastTxHash("");
+    setTxConfirmState("idle");
+    setStatusKind("info");
+    setStatusMsg(
+      next === "mainnet"
+        ? tr("Switched to Mainnet — real funds.", "Cambiado a Mainnet — fondos reales.")
+        : tr(
+            "Switched to Preprod Sandbox — test ADA only.",
+            "Cambiado a Preprod Sandbox — solo ADA de prueba.",
+          ),
+    );
   }
 
   function friendlyError(err: unknown): string {
@@ -343,21 +438,29 @@ export default function App() {
   );
 
   async function executeTx(label: string, buildFn: () => Promise<unknown>) {
-    if (!wallet) {
+    if (!wallet || !rawWallet) {
       setStatusKind("error");
       setStatusMsg(tr("Connect a CIP-30 wallet first.", "Conectá una wallet CIP-30 primero."));
       return;
     }
-    if (!networkOk) {
+    let netId: number;
+    try {
+      netId = await rawWallet.getNetworkId();
+    } catch {
+      netId = -1;
+    }
+    if (netId !== expectedNetworkId) {
+      setWalletNetworkOk(false);
       setStatusKind("error");
       setStatusMsg(
         tr(
-          "Wallet is not on Preprod (networkId 0). Switch your CIP-30 wallet to Preprod and reconnect.",
-          "La wallet no está en Preprod (networkId 0). Cambiá tu wallet CIP-30 a Preprod y volvé a conectar.",
+          `Wallet network mismatch. Switch your CIP-30 wallet to ${network} (networkId ${expectedNetworkId}).`,
+          `Red incorrecta. Cambiá tu wallet CIP-30 a ${network} (networkId ${expectedNetworkId}).`,
         ),
       );
       return;
     }
+    setWalletNetworkOk(true);
     if (txConfirmState === "confirming") {
       setStatusKind("info");
       setStatusMsg(
@@ -412,16 +515,18 @@ export default function App() {
 
     for (const s of streams) {
       totalTvlLov += s.lovelace;
-      if (s.datum.buyoutAsk !== null) {
+      if (s.datum.buyout !== null) {
         listedCount += 1;
         listedVolumeLov += s.lovelace;
-        const y = calcImpliedYield({
-          remainingLovelace: s.lovelace,
-          askLovelace: s.datum.buyoutAsk,
-          endTimeMs: s.datum.schedule.endTime,
-          nowMs,
-        });
-        if (y.impliedAprPct > bestApr) bestApr = y.impliedAprPct;
+        if (s.datum.buyout.askPolicy === "" && s.datum.buyout.askName === "") {
+          const y = calcImpliedYield({
+            remainingLovelace: s.lovelace,
+            askLovelace: s.datum.buyout.askAmount,
+            endTimeMs: s.datum.schedule.endTime,
+            nowMs,
+          });
+          if (y.impliedAprPct > bestApr) bestApr = y.impliedAprPct;
+        }
       }
     }
     return { totalTvlLov, listedVolumeLov, listedCount, bestApr };
@@ -429,7 +534,7 @@ export default function App() {
 
   const buyoutFeeBps = settingsState?.current.buyoutFeeBps ?? 30;
   const isPaused = settingsState?.current.paused ?? false;
-  const txLocked = busy || txConfirmState === "confirming" || (Boolean(wallet) && !networkOk);
+  const txLocked = busy || txConfirmState === "confirming" || (Boolean(wallet) && !walletNetworkOk);
 
   return (
     <div className="lv-shell">
@@ -456,6 +561,17 @@ export default function App() {
         </div>
 
         <div className="lv-nav-actions">
+          <select
+            className="lv-select"
+            aria-label={tr("Network selector", "Selector de red")}
+            data-testid="network-selector"
+            value={network}
+            disabled={busy}
+            onChange={(e) => switchNetwork(e.target.value as SelectedNetwork)}
+          >
+            <option value="preprod">Preprod Sandbox</option>
+            <option value="mainnet">Mainnet</option>
+          </select>
           <span className={`lv-pill ${isPaused ? "lv-pill-amber" : "lv-pill-emerald"}`}>
             {isPaused ? "PAUSED" : "LIVE"} · {providerLabel}
           </span>
@@ -501,7 +617,7 @@ export default function App() {
             </div>
           ) : (
             <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
-              <span className={`lv-pill mono ${networkOk ? "lv-pill-emerald" : "lv-pill-rose"}`}>
+              <span className={`lv-pill mono ${walletNetworkOk ? "lv-pill-emerald" : "lv-pill-rose"}`}>
                 {shortHash(address, 10, 6)}
               </span>
               <button
@@ -517,17 +633,43 @@ export default function App() {
         </div>
       </header>
 
+      {/* LV-17: network isolation banner */}
+      <div
+        className={`lv-banner ${network === "mainnet" ? "lv-banner-error" : "lv-banner-success"}`}
+        style={{ fontWeight: 700 }}
+        data-testid="network-banner"
+        data-network={network}
+      >
+        {network === "mainnet"
+          ? tr(
+              "MAINNET — real ADA and real funds. Transactions are irreversible.",
+              "MAINNET — ADA real y fondos reales. Las transacciones son irreversibles.",
+            )
+          : tr(
+              "PREPROD SANDBOX — test ADA only. No real funds are used.",
+              "PREPROD SANDBOX — solo ADA de prueba. No se usan fondos reales.",
+            )}
+        {rawWallet && !walletNetworkOk && (
+          <span style={{ display: "block", marginTop: 4 }}>
+            {tr(
+              `Wallet is on the wrong network. Switch it to ${network} (networkId ${expectedNetworkId}).`,
+              `La wallet está en la red incorrecta. Cambiala a ${network} (networkId ${expectedNetworkId}).`,
+            )}
+          </span>
+        )}
+      </div>
+
       {/* Global Live KPI Strip (works before wallet connect!) */}
       <section className="lv-kpi-grid">
         <div className="lv-kpi-card">
           <div className="lv-kpi-label">{tr("Global Protocol TVL", "TVL Global del Protocolo")}</div>
           <div className="lv-kpi-value mono">{fmtAda(kpis.totalTvlLov)} ADA</div>
           <div className="lv-kpi-sub">
-            {tr("Discovered across all StakeCredentials", "Descubierto en toda la red Preprod")}
+            {tr(`Discovered on ${network}`, `Descubierto en ${network}`)}
           </div>
         </div>
         <div className="lv-kpi-card">
-          <div className="lv-kpi-label">{tr("Active Streams (Preprod)", "Streams Activos (Preprod)")}</div>
+          <div className="lv-kpi-label">{tr(`Active Streams (${network})`, `Streams Activos (${network})`)}</div>
           <div className="lv-kpi-value mono">{streams.length}</div>
           <div className="lv-kpi-sub">
             {tr("Non-custodial Plutus V3 eUTxOs", "eUTxOs Plutus V3 no-custodiales")}
@@ -668,40 +810,50 @@ export default function App() {
         />
       )}
 
-      {activeTab === "vault" && (
-        <SmartWalletTab
-          lang={lang}
-          network={network}
-          provider={provider}
-          wallet={wallet}
-          contract={contract}
-          settingsClient={settingsClient}
-          pkh={pkh}
-          address={address}
-          busy={txLocked}
-          onExecuteTx={executeTx}
-        />
-      )}
+      {activeTab === "vault" &&
+        (provider ? (
+          <SmartWalletTab
+            lang={lang}
+            network={network}
+            provider={provider}
+            wallet={wallet}
+            contract={contract}
+            settingsClient={settingsClient}
+            pkh={pkh}
+            address={address}
+            busy={txLocked}
+            onExecuteTx={executeTx}
+          />
+        ) : (
+          <div className="lv-card">
+            {tr("Loading chain provider...", "Cargando proveedor de cadena...")}
+          </div>
+        ))}
 
-      {activeTab === "governance" && (
-        <GovernanceTab
-          lang={lang}
-          network={network}
-          provider={provider}
-          wallet={wallet}
-          contract={contract}
-          settingsClient={settingsClient}
-          deployment={deployment}
-          settingsState={settingsState}
-          pkh={pkh}
-          busy={txLocked}
-          onDeploymentChange={(d) => {
-            setDeployment(d);
-            localStorage.setItem(deploymentStorageKey, JSON.stringify(d));
-          }}
-          onExecuteTx={executeTx}
-        />
-      )}
+      {activeTab === "governance" &&
+        (provider ? (
+          <GovernanceTab
+            lang={lang}
+            network={network}
+            provider={provider}
+            wallet={wallet}
+            contract={contract}
+            settingsClient={settingsClient}
+            deployment={deployment}
+            settingsState={settingsState}
+            pkh={pkh}
+            busy={txLocked}
+            onDeploymentChange={(d) => {
+              setDeployment(d);
+              localStorage.setItem(deploymentStorageKey, JSON.stringify(d));
+            }}
+            onExecuteTx={executeTx}
+          />
+        ) : (
+          <div className="lv-card">
+            {tr("Loading chain provider...", "Cargando proveedor de cadena...")}
+          </div>
+        ))}
     </div>
   );
 }

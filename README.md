@@ -150,7 +150,7 @@ All `.env` and `.env.local` files are gitignored. Choose the file matching what 
 | File | Used by | Purpose |
 |---|---|---|
 | `off-chain/.env.local` (copy from `off-chain/.env.example`) | `off-chain` CLI & scripts | `MNEMONIC`, optional `DEMETER_API_KEY` / `BLOCKFROST_API_KEY` / `KOIOS_API_KEY`. Falls back automatically to `KoiosProvider("preprod")` when keys are omitted. |
-| `frontend/.env.local` (copy from `frontend/.env.example`) | `just frontend` (Vite dApp) | Browser-only `VITE_*` variables (`VITE_CARDANO_NETWORK`, optional `VITE_DEMETER_BLOCKFROST_URL`, `VITE_DEMETER_API_KEY`, `VITE_BLOCKFROST_API_KEY`, `VITE_KOIOS_API_KEY`). **Note:** every `VITE_*` variable is public in client JS; leave keys empty for production builds to use Koios via the built-in Vite proxy, or use a server-side proxy for private keys. |
+| `frontend/.env.local` (copy from `frontend/.env.example`) | `just frontend` (Vite dApp) | Browser-only `VITE_*` variables (`VITE_CARDANO_NETWORK`, optional `VITE_API_BASE_URL`, `VITE_MARKETPLACE_API_URL`). **No API keys:** the browser sends all chain requests to the backend proxy (`/api/provider/:network`, `/api/streams/:network`). Vite proxies `/api` to `http://127.0.0.1:8787` in dev. |
 | `.env` (optional, copy from `.env.example`) | Local Yaci DevKit | Shared `INDEXER_URL` / `YACI_ADMIN_URL` seam written by `just -f devnet/Justfile dev`. |
 
 ## Quickstart
@@ -167,10 +167,11 @@ just test       # Run 96 Aiken unit tests (12 fuzz) + 59 off-chain unit tests (+
 just frontend   # Start the Preprod web dApp (Vite + React + CIP-30) on http://localhost:5173
 ```
 
-To test with your own Demeter / Blockfrost key in local dev:
+The frontend needs the backend running for chain reads and submissions. Configure indexer keys only in `server/.env` (they stay on the server; never in `VITE_*` variables):
 
 ```bash
-cp frontend/.env.example frontend/.env.local   # set VITE_DEMETER_API_KEY (or leave empty for Koios proxy)
+cp frontend/.env.example frontend/.env.local   # optional: choose default network and API base
+cp server/.env.example server/.env             # set indexer keys and script/settings addresses
 ```
 
 > **Note on `just test`:** Without a running local Yaci DevKit (`INDEXER_URL`), the 2 off-chain integration tests (`contract.integration.test.ts`, `treasury.integration.test.ts`) and the `devnet` smoke test gracefully skip while all **96 Aiken checks** (12 fuzz) and **59 off-chain unit tests** execute. To run the full integration suite against a local devnet, start Yaci DevKit (`just -f devnet/Justfile dev` on Linux/macOS or `just -f devnet/Justfile docker-up` on Windows) and re-run `just test`.

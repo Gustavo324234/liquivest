@@ -19,8 +19,10 @@ export const PROXY_TIMEOUT_MS = 30_000;
 
 type RouteRule = { method: string; pattern: RegExp };
 
+// LV-17: allow the extra routes used by Mesh's browser Blockfrost/Koios clients.
 const BLOCKFROST_ROUTES: RouteRule[] = [
   { method: "GET", pattern: /^addresses\/[0-9a-z_]+\/utxos$/ },
+  { method: "GET", pattern: /^addresses\/[0-9a-z_]+\/utxos\/[0-9a-f]+$/i },
   { method: "GET", pattern: /^addresses\/[0-9a-z_]+\/txs$/ },
   { method: "GET", pattern: /^addresses\/[0-9a-z_]+$/ },
   { method: "GET", pattern: /^accounts\/[0-9a-z_]+$/ },
@@ -37,6 +39,7 @@ const BLOCKFROST_ROUTES: RouteRule[] = [
   { method: "GET", pattern: /^scripts\/[0-9a-f]{56}$/i },
   { method: "POST", pattern: /^tx\/submit$/ },
   { method: "POST", pattern: /^utils\/txs\/evaluate$/ },
+  { method: "POST", pattern: /^utils\/txs\/evaluate\/utxos$/ },
 ];
 
 const KOIOS_ROUTES: RouteRule[] = [
@@ -47,6 +50,9 @@ const KOIOS_ROUTES: RouteRule[] = [
   { method: "POST", pattern: /^tx_info$/ },
   { method: "POST", pattern: /^tx_utxos$/ },
   { method: "POST", pattern: /^tx_submit$/ },
+  { method: "POST", pattern: /^submittx$/ },
+  { method: "POST", pattern: /^ogmios$/ },
+  { method: "POST", pattern: /^block_info$/ },
   { method: "POST", pattern: /^asset_addresses$/ },
   { method: "POST", pattern: /^asset_info$/ },
   { method: "POST", pattern: /^account_info$/ },
