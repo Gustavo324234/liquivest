@@ -17,6 +17,9 @@ off-chain/.env
 off-chain/.env.local
 frontend/.env
 frontend/.env.local
+server/.env
+server/.env.local
+server/data/
 
 # IDE
 .idea/

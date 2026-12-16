@@ -24,6 +24,15 @@ test-off-chain:
     @echo '{{BOLD + CYAN}}▶ off-chain · testing · MeshJS{{NORMAL}}'
     @just -f off-chain/Justfile test
 
+# --- Server (Hono + node:sqlite) ---
+build-server:
+    @echo '{{BOLD + CYAN}}▶ server · building · Hono{{NORMAL}}'
+    @just -f server/Justfile build
+
+test-server:
+    @echo '{{BOLD + CYAN}}▶ server · testing · Hono{{NORMAL}}'
+    @just -f server/Justfile test
+
 # --- Devnet (Yaci DevKit) ---
 test-integration:
     @echo '{{BOLD + CYAN}}▶ devnet · integration test · Yaci DevKit{{NORMAL}}'
@@ -41,12 +50,12 @@ build-frontend: build-off-chain
     @echo '{{BOLD + CYAN}}▶ frontend · building · Vite{{NORMAL}}'
     cd frontend && npm ci --silent && npm run build
 
-build: build-on-chain build-off-chain build-frontend
+build: build-on-chain build-off-chain build-server build-frontend
     @echo '{{BOLD + GREEN}}✓ Build complete{{NORMAL}}'
 
 # Build the blueprint first (consumers read ../blueprint/plutus.json), then run
 # each component's tests in role order.
-test: build-on-chain test-on-chain test-off-chain test-integration
+test: build-on-chain test-on-chain test-off-chain test-server test-integration
     @echo '{{BOLD + BLACK + BG_GREEN}}  ✓  All tests passed  {{NORMAL}}'
 
 # One-command quickstart: build on-chain + off-chain and launch the Preprod dApp.
