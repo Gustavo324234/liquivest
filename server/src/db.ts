@@ -133,6 +133,34 @@ export class LiquiVestDb {
     }
   }
 
+  getDemoState(network: string, key: string): string | undefined {
+    const row = this.db
+      .prepare("SELECT value FROM demo_state WHERE network = ? AND key = ?")
+      .get(network, key) as { value: string } | undefined;
+    return row?.value;
+  }
+
+  setDemoState(
+    network: string,
+    key: string,
+    value: string,
+    nowMs: number = Date.now(),
+  ): void {
+    this.db
+      .prepare(
+        `INSERT INTO demo_state (network, key, value, updated_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(network, key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+      )
+      .run(network, key, value, nowMs);
+  }
+
+  deleteDemoState(network: string, key: string): void {
+    this.db
+      .prepare("DELETE FROM demo_state WHERE network = ? AND key = ?")
+      .run(network, key);
+  }
+
   /** Add LV-15 columns to databases created by LV-13. */
   private migrate(): void {
     const columns = this.db

@@ -18,6 +18,8 @@ import { Hono } from "hono";
 import { createChainAdapter, type ChainAdapter } from "./chain.js";
 import { loadConfig, type ServerConfig } from "./config.js";
 import { openDatabase, type LiquiVestDb } from "./db.js";
+import { createDemoService, type DemoService } from "./demo.js";
+import { registerDemoRoutes } from "./routes/demo.js";
 import { handleProviderProxy } from "./routes/provider.js";
 import {
   registerSettlementRoutes,
@@ -32,6 +34,8 @@ export type AppDeps = {
   chain?: ChainAdapter;
   /** Injectable settlement verifier for tests (default: verifySettlementTx). */
   verifySettlement?: SettlementVerifier;
+  /** Injectable demo sandbox service for tests (default: real SDK wallet). */
+  demoService?: DemoService;
 };
 
 export function createApp(deps: AppDeps): Hono {
@@ -67,6 +71,11 @@ export function createApp(deps: AppDeps): Hono {
     db: deps.db,
     chain,
     verifySettlement: deps.verifySettlement,
+  });
+  registerDemoRoutes(app, {
+    config: deps.config,
+    db: deps.db,
+    service: deps.demoService ?? createDemoService(deps.config),
   });
 
   return app;

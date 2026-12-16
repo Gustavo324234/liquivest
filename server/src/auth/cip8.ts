@@ -42,6 +42,9 @@ const ALLOWED_ACTIONS = new Set([
   "settlement:offer",
   "settlement:complete",
   "settlement:cancel",
+  "demo:fund",
+  "demo:stream",
+  "demo:settle",
 ]);
 
 export type VerifiedCip8 = {

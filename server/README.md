@@ -19,6 +19,7 @@ and (on Preprod only) demo sandbox.
   (`offered -> completed`).
 - `POST /api/settlements/:network/:id/cancel` — cancel an open settlement.
 - `GET /api/settlements/:network/:id` — read a settlement for hand-off.
+- `POST /api/demo/fund|stream|settle` — Preprod sandbox only. Returns 404 on mainnet or when `LIQUIVEST_DEMO_MNEMONIC` is unset. Uses a SQLite lock, a per-wallet in-flight reservation and a daily faucet cap. Requires CIP-8 signed requests with actions `demo:fund`, `demo:stream` and `demo:settle`.
 
 ## Signed requests (CIP-8)
 
