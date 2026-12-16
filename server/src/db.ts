@@ -16,6 +16,27 @@ export type DbOptions = {
 
 const DEFAULT_CLEANUP_INTERVAL_MS = 60_000;
 
+export type SettlementStatus =
+  | "requested"
+  | "offered"
+  | "completed"
+  | "cancelled";
+
+export type SettlementRow = {
+  id: string;
+  network: string;
+  stream_ref: string;
+  locker_address: string;
+  beneficiary_address: string;
+  amount: number;
+  status: SettlementStatus;
+  tx_cbor: string | null;
+  requested_by: string | null;
+  offered_by: string | null;
+  created_at: number;
+  updated_at: number;
+};
+
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS used_nonces (
   network TEXT NOT NULL,
@@ -37,6 +58,8 @@ CREATE TABLE IF NOT EXISTS settlements (
   amount INTEGER NOT NULL,
   status TEXT NOT NULL CHECK (status IN ('requested', 'offered', 'completed', 'cancelled')),
   tx_cbor TEXT,
+  requested_by TEXT,
+  offered_by TEXT,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );
@@ -67,6 +90,7 @@ export class LiquiVestDb {
     this.db.exec("PRAGMA busy_timeout=5000;");
     this.db.exec("PRAGMA foreign_keys=ON;");
     this.db.exec(SCHEMA);
+    this.migrate();
     this.purgeExpiredNonces();
 
     const interval = options.nonceCleanupIntervalMs ?? DEFAULT_CLEANUP_INTERVAL_MS;
@@ -107,6 +131,92 @@ export class LiquiVestDb {
       if (/UNIQUE|PRIMARY KEY|constraint/i.test(message)) return false;
       throw err;
     }
+  }
+
+  /** Add LV-15 columns to databases created by LV-13. */
+  private migrate(): void {
+    const columns = this.db
+      .prepare("PRAGMA table_info(settlements)")
+      .all() as Array<{ name: string }>;
+    const names = new Set(columns.map((c) => c.name));
+    if (!names.has("requested_by")) {
+      this.db.exec("ALTER TABLE settlements ADD COLUMN requested_by TEXT");
+    }
+    if (!names.has("offered_by")) {
+      this.db.exec("ALTER TABLE settlements ADD COLUMN offered_by TEXT");
+    }
+  }
+
+  createSettlement(params: {
+    id: string;
+    network: string;
+    streamRef: string;
+    lockerAddress: string;
+    beneficiaryAddress: string;
+    amount: number;
+    requestedBy: string;
+    nowMs: number;
+  }): void {
+    this.db
+      .prepare(
+        `INSERT INTO settlements (
+          id, network, stream_ref, locker_address, beneficiary_address,
+          amount, status, tx_cbor, requested_by, offered_by, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, 'requested', NULL, ?, NULL, ?, ?)`,
+      )
+      .run(
+        params.id,
+        params.network,
+        params.streamRef,
+        params.lockerAddress,
+        params.beneficiaryAddress,
+        params.amount,
+        params.requestedBy,
+        params.nowMs,
+        params.nowMs,
+      );
+  }
+
+  getSettlement(id: string): SettlementRow | undefined {
+    return this.db
+      .prepare("SELECT * FROM settlements WHERE id = ?")
+      .get(id) as unknown as SettlementRow | undefined;
+  }
+
+  listOpenSettlements(network: string): SettlementRow[] {
+    return this.db
+      .prepare(
+        "SELECT * FROM settlements WHERE network = ? AND status IN ('requested', 'offered') ORDER BY created_at ASC",
+      )
+      .all(network) as unknown as SettlementRow[];
+  }
+
+  transitionSettlement(params: {
+    id: string;
+    network: string;
+    from: SettlementStatus[];
+    to: SettlementStatus;
+    txCbor?: string | null;
+    offeredBy?: string | null;
+    nowMs: number;
+  }): boolean {
+    const placeholders = params.from.map(() => "?").join(", ");
+    const result = this.db
+      .prepare(
+        `UPDATE settlements
+         SET status = ?, tx_cbor = COALESCE(?, tx_cbor), offered_by = COALESCE(?, offered_by), updated_at = ?
+         WHERE id = ? AND network = ? AND status IN (${placeholders})`,
+      )
+      .run(
+        params.to,
+        params.txCbor ?? null,
+        params.offeredBy ?? null,
+        params.nowMs,
+        params.id,
+        params.network,
+        ...params.from,
+      );
+    return Number(result.changes) > 0;
   }
 
   /** Delete expired nonce rows. Returns the number of deleted rows. */

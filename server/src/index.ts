@@ -15,12 +15,23 @@ import { pathToFileURL } from "node:url";
 import { serve } from "@hono/node-server";
 import { Hono } from "hono";
 
+import { createChainAdapter, type ChainAdapter } from "./chain.js";
 import { loadConfig, type ServerConfig } from "./config.js";
 import { openDatabase, type LiquiVestDb } from "./db.js";
+import { handleProviderProxy } from "./routes/provider.js";
+import {
+  registerSettlementRoutes,
+  type SettlementVerifier,
+} from "./routes/settlements.js";
+import { handleListStreams } from "./routes/streams.js";
 
 export type AppDeps = {
   config: ServerConfig;
   db: LiquiVestDb;
+  /** Injectable chain adapter for tests (default: real indexer fetch). */
+  chain?: ChainAdapter;
+  /** Injectable settlement verifier for tests (default: verifySettlementTx). */
+  verifySettlement?: SettlementVerifier;
 };
 
 export function createApp(deps: AppDeps): Hono {
@@ -44,6 +55,18 @@ export function createApp(deps: AppDeps): Hono {
       };
     }
     return c.json({ networks });
+  });
+
+  const chain = deps.chain ?? createChainAdapter(deps.config);
+  app.all("/api/provider/:network/*", (c) => handleProviderProxy(c, deps.config));
+  app.get("/api/streams/:network", (c) =>
+    handleListStreams(c, deps.config, chain),
+  );
+  registerSettlementRoutes(app, {
+    config: deps.config,
+    db: deps.db,
+    chain,
+    verifySettlement: deps.verifySettlement,
   });
 
   return app;
