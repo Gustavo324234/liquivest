@@ -31,7 +31,7 @@ Built on Plutus V3 and `input-output-hk/contracts-library`, **LiquiVest** separa
 3. **Stage 3 — Partial Cashout Without Dumps (`SplitStream` + `MutualEarlySettle` or `BuyoutStream`):**
    - **Sell Only What You Need:** Instead of liquidating 100%, a contributor splits an irrevocable stream (`e.g., 25% sold / 75% retained`) — covering urgent expenses while keeping 75% long-term alignment.
    - **Day-1 Liquidity via True Dynamic Discounting (`MutualEarlySettle`):** Zero cold-start dependency on external LPs. With dual signatures (DAO + Contributor), `MutualEarlySettle` **closes the locked UTxO itself** (zero double-capital lockup), pays the contributor instant discounted cash, collects the `0.30%` protocol fee, and immediately unlocks the discount savings (or absorbs native tokens off the market so they never hit DEX pools) back to the DAO.
-   - **Open Factoring Orderbook (`ListForBuyout` · `BuyoutStream` · `AcceptOffer`):** Ecosystem funds and fixed-income buyers acquire solvency-verified streams atomically in one transaction.
+   - **Open Factoring Orderbook (`ListForBuyout` · `BuyoutStream` ):** Ecosystem funds and fixed-income buyers acquire solvency-verified streams atomically in one transaction.
 
 ---
 
@@ -55,7 +55,7 @@ Built on Plutus V3 and `input-output-hk/contracts-library`, **LiquiVest** separa
 
 - **Zero-CAC Protocol Wedge (`0 ADA` Core Streaming):** `Create`, `Claim`, `Revoke`, `ConfirmStream`, and `SplitStream` charge **`0 ADA`** protocol fee — outcompeting flat-fee (`1.5 ADA`) vesting tools to win DAO treasury distribution.
 - **Un-Bypassable `0.30%` Atomic Settlement Fee (`1.5 ADA` min-UTxO floor):**
-  - Enforced on-chain across `BuyoutStream`, `AcceptOffer`, and `MutualEarlySettle` via `ProtocolSettings` (hard-capped `<= 500 bps`).
+  - Enforced on-chain across `BuyoutStream` and `MutualEarlySettle` via `ProtocolSettings` (hard-capped `<= 500 bps`).
   - **Why `TransferBeneficiary` (`0 ADA`) does not break unit economics:** `TransferBeneficiary` exists for safe hardware/compromised wallet rotation and carries **zero payment escrow** (unacceptable counterparty risk between strangers) and **cannot unlock funds before `end_time`**. To unlock confirmed capital early via Dynamic Discounting, DAO and Contributor *must* use `MutualEarlySettle`, where the `0.30%` fee is enforced by the Plutus V3 validator.
 - **Scalable B2B Treasury OS (Hybrid Revenue Engine):** No protocol token or inflationary emissions; fees are collected in ADA. While `0.30%` prices trustless liquidity settlement, recurring revenue scales via a USD/stablecoin-priced **B2B Treasury Suite** (\$250/mo target tier: CSV batch payroll automation, dynamic discounting workflows, Catalyst audit/accounting exports, and `Smart Wallet` spending-limit orchestration).
 
@@ -67,19 +67,19 @@ Built on Plutus V3 and `input-output-hk/contracts-library`, **LiquiVest** separa
 Treasury / DAO
    │  CreateStream (inline StreamDatum + preserved StakeCredential)
    ▼
-LiquiVest Plutus V3 Validator (e41905a2...dee326) ◀── CIP-31 Ref Input: ProtocolSettings (b34eb433...)
+LiquiVest Plutus V3 Validator (03626afc...664ccb66) ◀── CIP-31 Ref Input: ProtocolSettings (b34eb433...)
    ├──▶ SplitStream (10–90% parallel eUTxO tranching on revocable milestones or irrevocable receivables)
    ├──▶ Revoke (Fair Clawback via finite upper_bound; accrued→beneficiary, unvested→treasury)
    ├──▶ ConfirmStream (flips approved tranche revocable: True → False for Reverse Factoring)
    ├──▶ Claim (partial linear or 100% maturity drain; non-custodial even when protocol paused)
    ├──▶ MutualEarlySettle (dual-signed Dynamic Discounting; closes UTxO directly + 30 bps / 1.5 ADA fee)
-   └──▶ ListForBuyout ──▶ BuyoutStream / AcceptOffer (on-chain unvested solvency + pure-ADA fair-value
+   └──▶ ListForBuyout ──▶ BuyoutStream (on-chain unvested solvency + pure-ADA fair-value
                                                        ceiling + InlineDatum(own_ref) anti-double-satisfaction)
 ```
 
-- **Strict On-Chain Security Enforced Today (**12 Redeemers · 81 Aiken Checks · 13 Off-Chain Unit Tests**):**
-  - **Non-Custodial Principal:** Emergency `pause_protocol` can only pause secondary settlements (`ListForBuyout`, `BuyoutStream`, `AcceptOffer`, `MutualEarlySettle`); it can **never** block `Claim`, `Cancel`, `Revoke`, `CancelBuyout`, `TransferBeneficiary`, or `SplitStream`.
-  - **On-Chain Unvested Solvency & Fair-Value Guard:** Every secondary listing and settlement (`ListForBuyout`, `BuyoutStream`, `AcceptOffer`, `MutualEarlySettle`) verifies on-chain at consensus-bounded `lower_bound < end_time` that the UTxO physically holds **100% of all unvested schedule assets** (blocking underfunded/fake stream listings on-chain) and caps pure-ADA settlement prices at `<= locked_lovelace`.
+- **Strict On-Chain Security Enforced Today (**10 Redeemers · 96 Aiken Checks (12 fuzz) · 59 Off-Chain Unit Tests**):**
+  - **Non-Custodial Principal:** Emergency `pause_protocol` can only pause secondary settlements (`ListForBuyout`, `BuyoutStream`, `MutualEarlySettle`); it can **never** block `Claim`, `Cancel`, `Revoke`, `CancelBuyout`, `TransferBeneficiary`, or `SplitStream`.
+  - **On-Chain Unvested Solvency & Fair-Value Guard:** Every secondary listing and settlement (`ListForBuyout`, `BuyoutStream`, `MutualEarlySettle`) verifies on-chain at consensus-bounded `lower_bound < end_time` that the UTxO physically holds **100% of all unvested schedule assets** (blocking underfunded/fake stream listings on-chain) and caps pure-ADA settlement prices at `<= locked_lovelace`.
   - **Validity Window Safety Floor:** `ProtocolSettings` enforces `buyout_fee_bps <= 500` and `max_validity_ms >= 60,000 ms` so Fair Clawback (`Revoke`) can never be bricked by sub-minute validity parameters.
 - **Mainnet Launch Gates (8-Week Roadmap):**
   1. **Dedicated Kupo Indexer + Optional Genesis Stream NFT (Weeks 1–2):** Replace public Koios `/credential_utxos` discovery with a dedicated Kupo instance + optional one-shot stream ID token for instant enterprise indexing.
@@ -95,14 +95,16 @@ LiquiVest Plutus V3 Validator (e41905a2...dee326) ◀── CIP-31 Ref Input: Pr
 | `Settings` Policy ID | `b34eb433a3fb805468e8e8e8edf8406a9800ccf8c5d3ff865616eb53` |
 | `Settings` Script Address | `addr_test1wze5adpn50acq4rgar5w3m0cgp4fsqxvlrza8lux2ctwk5cwucdku` |
 | `Settings` Init Tx | `b5a2524aabaabc9af41dffc5a525d6fa56a14fea14606f623fe4f441d63fce17` |
-| `LiquiVest` Stream Script Hash (`HEAD`) | `e41905a2166169920e4e6c8bfa10fba3601988dcfd31077b03dee326` |
+| `LiquiVest` Stream Script Hash (`HEAD`) | `03626afc569c2d3476ac4c49f941a89eefaff85e1c5e862d664ccb66` |
 | `LiquiVest` Script Address (Preprod Treasury) | `addr_test1zrjpjpdzzesknyswfekgh7sslw3kqxvgmn7nzpmmq00wxfnd72uyxgprjgc343xxzvvu50e36l7cehj0yh2jkgymyytqkjjcaq` |
 | `LiquiVest` Script Address (Enterprise) | `addr_test1wrjpjpdzzesknyswfekgh7sslw3kqxvgmn7nzpmmq00wxfspzq7qp` |
 | `Smart Wallet` Script Hash | *Derived per treasury `seedUtxo` + `Settings`* |
 | Landing & Financial Simulator | [https://liquivest.orioncrea.com](https://liquivest.orioncrea.com) |
 | Hosted `Preprod` dApp (CIP-30) | [https://liquivest.orioncrea.com/dapp/](https://liquivest.orioncrea.com/dapp/) |
 
-### Verified `Preprod` Transactions (Full End-to-End Lifecycle on `e41905a2...dee326`)
+> **Note (pre-redeploy):** The public Preprod deployment reflects the *previous* schema (12 redeemers, legacy `fee_collector` datum). The `HEAD` validator above uses the current 10-redeemer schema (`fee_collector: Address`); the public deployment will be refreshed with LV-21. The transactions listed below were executed on the previous deployment.
+
+### Verified `Preprod` Transactions (Full End-to-End Lifecycle)
 
 Every step of the upgraded **Create → Milestone SplitStream → ConfirmStream / Fair Clawback (`Revoke`) → Partial Claim → Solvency-Guarded ListForBuyout → Atomic BuyoutStream → Dual-Signed Dynamic Discounting (`MutualEarlySettle`) → Final Claim** lifecycle is executed and verified on Cardano Preprod across two distinct wallets (Treasury / Buyer `addr_test1qqalpu...7wt965` and Contributor / Seller `addr_test1qqf2y3...hcsjel`):
 
@@ -128,8 +130,8 @@ Every step of the upgraded **Create → Milestone SplitStream → ConfirmStream 
 | Source (`input-output-hk/contracts-library`) | New Protocol Logic (`LiquiVest`) |
 |---|---|
 | `Settings` (`settings_typed` validator + `get_settings_datum` CIP-31 Reference Input) | `ProtocolSettings` (`LiquiVestParams`: `pause_protocol`, `buyout_fee_bps <= 500`, `fee_collector`, `max_validity_ms >= 60_000`) |
-| `VestingDatum`, `VestedAsset`, `vested_quantity`, `bundle_well_formed` | `on-chain/validators/liquivest.ak` (`stream.spend` with **12 redeemers**: `Claim`, `Cancel`, `Revoke`, `ConfirmStream`, `ListForBuyout`, `CancelBuyout`, `BuyoutStream`, `TransferBeneficiary`, `TopUp`, `AcceptOffer`, `SplitStream`, `MutualEarlySettle`; Fair Clawback via finite `upper_bound`, revocable milestone tranching, zero-double-capital Dynamic Discounting, on-chain unvested solvency & pure-ADA fair-value guards) |
-| `authorization.is_authorized` | Atomic `ListForBuyout` / `BuyoutStream` / `AcceptOffer` / `MutualEarlySettle` with `InlineDatum(own_ref)` anti-double-satisfaction & `StakeCredential` preservation |
+| `VestingDatum`, `VestedAsset`, `vested_quantity`, `bundle_well_formed` | `on-chain/validators/liquivest.ak` (`stream.spend` with **10 redeemers**: `Claim`, `Cancel`, `Revoke`, `ConfirmStream`, `ListForBuyout`, `CancelBuyout`, `BuyoutStream`, `TransferBeneficiary`, `SplitStream`, `MutualEarlySettle`; Fair Clawback via finite `upper_bound`, revocable milestone tranching, zero-double-capital Dynamic Discounting, on-chain unvested solvency & pure-ADA fair-value guards) |
+| `authorization.is_authorized` | Atomic `ListForBuyout` / `BuyoutStream` / `MutualEarlySettle` with `InlineDatum(own_ref)` anti-double-satisfaction & `StakeCredential` preservation |
 | `Smart Wallet` + `lovelace_spending_limit` (`@contracts-library/meshjs`) | `off-chain/src/treasury.ts` (`SmartWalletTreasury.createStreamFromSmartWallet` atomic funding with inline `StreamDatum`) |
 
 ---
@@ -161,7 +163,7 @@ Or run each step individually:
 
 ```bash
 just build      # Compile Aiken validators (Plutus V3) & bundle off-chain SDK
-just test       # Run 81 Aiken unit tests + 13 off-chain unit tests (+ devnet if running)
+just test       # Run 96 Aiken unit tests (12 fuzz) + 59 off-chain unit tests (+ devnet if running)
 just frontend   # Start the Preprod web dApp (Vite + React + CIP-30) on http://localhost:5173
 ```
 
@@ -171,7 +173,7 @@ To test with your own Demeter / Blockfrost key in local dev:
 cp frontend/.env.example frontend/.env.local   # set VITE_DEMETER_API_KEY (or leave empty for Koios proxy)
 ```
 
-> **Note on `just test`:** Without a running local Yaci DevKit (`INDEXER_URL`), the 2 off-chain integration tests (`contract.integration.test.ts`, `treasury.integration.test.ts`) and the `devnet` smoke test gracefully skip while all **81 Aiken checks** and **13 off-chain unit tests** execute. To run the full integration suite against a local devnet, start Yaci DevKit (`just -f devnet/Justfile dev` on Linux/macOS or `just -f devnet/Justfile docker-up` on Windows) and re-run `just test`.
+> **Note on `just test`:** Without a running local Yaci DevKit (`INDEXER_URL`), the 2 off-chain integration tests (`contract.integration.test.ts`, `treasury.integration.test.ts`) and the `devnet` smoke test gracefully skip while all **96 Aiken checks** (12 fuzz) and **59 off-chain unit tests** execute. To run the full integration suite against a local devnet, start Yaci DevKit (`just -f devnet/Justfile dev` on Linux/macOS or `just -f devnet/Justfile docker-up` on Windows) and re-run `just test`.
 
 ## Troubleshooting
 

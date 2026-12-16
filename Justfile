@@ -30,10 +30,16 @@ test-integration:
     @just -f devnet/Justfile test
 
 # --- Aggregate tasks ---
+[windows]
 build-frontend: build-off-chain
     @echo '{{BOLD + CYAN}}▶ frontend · building · Vite{{NORMAL}}'
     @if (-not (Test-Path 'frontend/node_modules')) { Push-Location frontend; npm install --no-fund --no-audit --loglevel=error; Pop-Location }
     Push-Location frontend; npm run --silent build; Pop-Location
+
+[unix]
+build-frontend: build-off-chain
+    @echo '{{BOLD + CYAN}}▶ frontend · building · Vite{{NORMAL}}'
+    cd frontend && npm ci --silent && npm run build
 
 build: build-on-chain build-off-chain build-frontend
     @echo '{{BOLD + GREEN}}✓ Build complete{{NORMAL}}'
