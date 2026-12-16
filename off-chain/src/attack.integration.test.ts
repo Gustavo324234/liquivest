@@ -290,6 +290,15 @@ describe.skipIf(!canRun)("LiquiVest Node Attack Tests (Yaci DevKit, LV-12)", () 
               ],
               datum: { type: "inline", data: honestOwnRef },
             }),
+            // Locker discount savings (5_000 locked - 4_000 settled = 1_000 tUSDM),
+            // returned to the locker's exact address with no datum.
+            output({
+              address: treasury.address,
+              value: [
+                { unit: "lovelace", quantity: MIN_FEE_UTXO_LOVELACE.toString() },
+                { unit: honestTokenUnit, quantity: (5_000n - honestSettleAmount).toString() },
+              ],
+            }),
           ]),
           budget,
         ),
