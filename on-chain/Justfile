@@ -18,6 +18,12 @@ build:
 test:
     @aiken check
 
+pbt:
+    @aiken check --max-success 1000
+
+fmt-check:
+    @aiken fmt --check
+
 [unix]
 clean:
     @rm -rf build/
