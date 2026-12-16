@@ -6,16 +6,24 @@ import {
   type IFetcher,
   mConStr0,
   mConStr1,
+  type NativeScript,
   networkConfig,
   type NetworkInput,
+  type PartEntry,
+  pubKeyAddress,
   resolveScriptHash,
+  scriptAddress,
+  serializeAddressObj,
   toMeshUtxo,
   TxBuilder,
   type TxWallet,
   type UTxO,
+  withdrawal,
 } from "@meshsdk/core";
 import {
+  addressToData,
   applyParts,
+  type Credential,
   launchParts,
   proposalTiming,
   proposeParts,
@@ -31,22 +39,19 @@ import { findSettingsUtxo, type GiftCardProvider, type SettingsRef } from "./con
 // Version note: @contracts-library/meshjs (package.json) ships the Settings
 // validator that the on-chain code reads through contracts-library-aiken
 // (../on-chain/aiken.toml). Bump the two together.
-//
-// The protocol's Settings instance, driven through @contracts-library/meshjs
-// (beta). It holds one value, `{ pause_protocol: Bool }`, that the gift card's
-// `redeem` validator reads. Changing it takes two transactions: `propose` writes
-// the new value as pending, and `apply` makes it current once `applyDelay` ms
-// have passed since the proposal's validity window closed. The library gives
-// each transaction as Mesh `TxBuilder` parts; this module builds them, the same
-// way ./contract.ts builds the gift-card transactions.
-//
-// Like ./contract.ts, this module has no Node-only dependencies.
 
 /**
  * How long a propose transaction stays valid. It must outlast block production
  * (about 20 s on public networks) plus submission; apply waits for it to end.
  */
 export const PROPOSE_TTL_MS = 180_000;
+
+/**
+ * Minimum timelock delay (24 hours in ms) enforced for Mainnet Settings
+ * deployments so users have a guaranteed window to react before parameter
+ * changes take effect.
+ */
+export const MAINNET_MIN_APPLY_DELAY_MS = 86_400_000;
 
 /**
  * The chain's "now": the latest block's time (POSIX ms). Validity ranges built
@@ -74,21 +79,41 @@ export async function chainTime(fetcher: IFetcher): Promise<number> {
 
 /**
  * Everything needed to re-derive a Settings instance: its one-shot seed UTxO,
- * the key that may propose and apply changes, and the apply delay. Persist it
- * (see `saveDeployment` in ./node.ts); gift cards are bound to it.
+ * the governing credential (key or Native Script Multisig) allowed to propose
+ * and apply changes, and the apply delay.
  */
 export type SettingsDeployment = {
   seedUtxo: { txHash: string; outputIndex: number };
-  /** Payment key hash allowed to propose and apply changes. */
-  authKeyHash: string;
+  /** Governing credential (verification key or script/multisig). */
+  authCredential?: Credential;
+  /** Legacy payment key hash alias (supported for backward compatibility). */
+  authKeyHash?: string;
   /** Minimum ms between a proposal's validity window and its apply. */
   applyDelay: number;
 };
 
+/** Resolve the governing Credential from a SettingsDeployment. */
+export function resolveAuthCredential(deployment: SettingsDeployment): Credential {
+  if (deployment.authCredential) {
+    return deployment.authCredential;
+  }
+  if (deployment.authKeyHash) {
+    return { kind: "key", hash: deployment.authKeyHash };
+  }
+  throw new Error("SettingsDeployment must specify authCredential or authKeyHash");
+}
+
+// STALE: old schema, replaced by deployments/preprod.json in LV-21.
+// Kept only for backwards compatibility with the public Preprod deployment,
+// which still uses the legacy settings datum and cannot be read by the new validator.
 export const PREPROD_DEFAULT_DEPLOYMENT: SettingsDeployment = {
   seedUtxo: {
     txHash: "57696a2f66d86b9aff9398e929d91fbb1af0db417ad538c99ff8e28e94f4a992",
     outputIndex: 2,
+  },
+  authCredential: {
+    kind: "key",
+    hash: "3bf0f00f944a388c55f01e23dddc4ed68006a18b4fca4a92ff769ae6",
   },
   authKeyHash: "3bf0f00f944a388c55f01e23dddc4ed68006a18b4fca4a92ff769ae6",
   applyDelay: 0,
@@ -100,6 +125,7 @@ export const PREPROD_DEFAULT_TREASURY_STAKE_HASH =
 export type LiquiVestParams = {
   paused: boolean;
   buyoutFeeBps: number;
+  /** Full bech32 Cardano address (payment + optional inline stake credential). */
   feeCollector: string;
   maxValidityMs: number;
 };
@@ -113,7 +139,7 @@ export type SettingsState = {
 
 /** The contracts-library parameters of a deployment. */
 export function settingsParams(deployment: SettingsDeployment): SettingsParams {
-  const auth = { kind: "key", hash: deployment.authKeyHash } as const;
+  const auth = resolveAuthCredential(deployment);
   return {
     seedUtxo: deployment.seedUtxo,
     proposeAuth: auth,
@@ -131,7 +157,7 @@ export function settingsScriptFor(deployment: SettingsDeployment) {
   return settingsTypedScript(settingsParams(deployment));
 }
 
-/** The settings NFT and address the gift card's `redeem` validator reads. */
+/** The settings NFT and address that `stream.spend` reads as a reference input. */
 export function settingsRefFor(
   deployment: SettingsDeployment,
   networkId: number,
@@ -146,14 +172,23 @@ export function settingsRefFor(
 
 /**
  * `ProtocolSettings { params: LiquiVestParams }` as Plutus data:
- * `Constr 0 [Constr 0 [Bool, Int, ByteArray, Int]]`.
+ * `Constr 0 [Constr 0 [Bool, Int, Address, Int]]`.
+ *
+ * `feeCollector` must be a valid bech32 Cardano address (no pointer stake).
  */
 export function protocolSettingsData(params: LiquiVestParams): Data {
+  if (!Number.isInteger(params.buyoutFeeBps) || params.buyoutFeeBps < 0 || params.buyoutFeeBps > 500) {
+    throw new Error("buyoutFeeBps must be an integer between 0 and 500");
+  }
+  if (!Number.isInteger(params.maxValidityMs) || params.maxValidityMs < 60_000) {
+    throw new Error("maxValidityMs must be an integer >= 60000");
+  }
+  const collectorData = addressToData(params.feeCollector);
   return mConStr0([
     mConStr0([
       params.paused ? mConStr1([]) : mConStr0([]),
       params.buyoutFeeBps,
-      params.feeCollector,
+      collectorData,
       params.maxValidityMs,
     ]),
   ]);
@@ -175,7 +210,55 @@ function constrIndex(value: PlutusJson | undefined): number | null {
   return typeof index === "number" || typeof index === "bigint" ? Number(index) : null;
 }
 
-function decodeParams(value: PlutusJson | undefined): LiquiVestParams {
+/**
+ * Decode a Plutus `cardano/address.Address` JSON object back into a bech32
+ * Cardano address. Rejects pointer stake credentials.
+ */
+export function decodePlutusAddress(
+  value: PlutusJson | undefined,
+  networkId: 0 | 1 = 0,
+): string {
+  if (constrIndex(value) !== 0 || (value?.fields?.length ?? 0) < 2) {
+    throw new Error("Invalid Plutus Address in ProtocolSettings");
+  }
+  const [payJson, stakeOptJson] = value!.fields!;
+  const payIdx = constrIndex(payJson);
+  const payHash = payJson?.fields?.[0]?.bytes;
+  if ((payIdx !== 0 && payIdx !== 1) || !payHash || payHash.length !== 56) {
+    throw new Error("Invalid payment credential in Plutus Address");
+  }
+
+  const stakeOptIdx = constrIndex(stakeOptJson);
+  let stakeHash: string | undefined;
+  let isScriptStake = false;
+  if (stakeOptIdx === 0) {
+    const stakeWrap = stakeOptJson?.fields?.[0];
+    if (constrIndex(stakeWrap) !== 0) {
+      throw new Error("Pointer stake credentials are not supported in ProtocolSettings");
+    }
+    const stakeCred = stakeWrap?.fields?.[0];
+    const stakeCredIdx = constrIndex(stakeCred);
+    const hash = stakeCred?.fields?.[0]?.bytes;
+    if ((stakeCredIdx !== 0 && stakeCredIdx !== 1) || !hash || hash.length !== 56) {
+      throw new Error("Invalid inline stake credential in Plutus Address");
+    }
+    stakeHash = hash;
+    isScriptStake = stakeCredIdx === 1;
+  } else if (stakeOptIdx !== 1) {
+    throw new Error("Invalid Option<StakeCredential> in Plutus Address");
+  }
+
+  const addrObj =
+    payIdx === 0
+      ? pubKeyAddress(payHash, stakeHash, isScriptStake)
+      : scriptAddress(payHash, stakeHash, isScriptStake);
+  return serializeAddressObj(addrObj, networkId);
+}
+
+function decodeParams(
+  value: PlutusJson | undefined,
+  networkId: 0 | 1,
+): LiquiVestParams {
   if (constrIndex(value) !== 0) {
     throw new Error("Settings value is not a ProtocolSettings record");
   }
@@ -188,17 +271,14 @@ function decodeParams(value: PlutusJson | undefined): LiquiVestParams {
   if (flag !== 0 && flag !== 1) {
     throw new Error("Invalid pause_protocol Bool in LiquiVestParams");
   }
-  if (
-    feeField?.int === undefined ||
-    collectorField?.bytes === undefined ||
-    validityField?.int === undefined
-  ) {
-    throw new Error("Invalid fields in LiquiVestParams");
+  if (feeField?.int === undefined || validityField?.int === undefined) {
+    throw new Error("Invalid numeric fields in LiquiVestParams");
   }
+  const feeCollector = decodePlutusAddress(collectorField, networkId);
   return {
     paused: flag === 1,
     buyoutFeeBps: Number(feeField.int),
-    feeCollector: collectorField.bytes,
+    feeCollector,
     maxValidityMs: Number(validityField.int),
   };
 }
@@ -209,16 +289,19 @@ function decodeOption(value: PlutusJson | undefined): PlutusJson | null {
 }
 
 /** Decode the Settings UTxO's inline datum. */
-export function decodeSettings(datumCbor: string): {
+export function decodeSettings(
+  datumCbor: string,
+  networkId: 0 | 1 = 0,
+): {
   state: SettingsState;
   datum: SettingsDatum;
 } {
   const json = deserializeDatum<PlutusJson>(datumCbor);
   const [current, next, nextApply] = json.fields ?? [];
-  const currentParams = decodeParams(current);
+  const currentParams = decodeParams(current, networkId);
   const nextValue = decodeOption(next);
   const nextApplyValue = decodeOption(nextApply);
-  const nextParams = nextValue ? decodeParams(nextValue) : null;
+  const nextParams = nextValue ? decodeParams(nextValue, networkId) : null;
   const pending =
     nextParams && nextApplyValue?.int !== undefined
       ? {
@@ -244,6 +327,28 @@ function paymentKeyHash(address: string): string {
   return pubKeyHash;
 }
 
+/**
+ * Helper to build the native-script withdraw-0 part and manual authorizer option
+ * when governing Settings via a Native Script Multisig (`kind: "script"`).
+ */
+function nativeAuthContext(
+  auth: Credential,
+  authNativeScript?: NativeScript | string,
+): { authorizer?: { manual: true }; extraParts: PartEntry[] } {
+  if (auth.kind === "key") {
+    return { extraParts: [] };
+  }
+  if (!authNativeScript) {
+    throw new Error(
+      `Settings authCredential is a script (${auth.hash}); provide authNativeScript for withdraw-0 authorization`,
+    );
+  }
+  return {
+    authorizer: { manual: true },
+    extraParts: [withdrawal.native({ script: authNativeScript, amount: 0n })],
+  };
+}
+
 export type SettingsInput = {
   /**
    * Reads chain state (UTxOs, protocol parameters, cost models) and submits.
@@ -253,59 +358,96 @@ export type SettingsInput = {
   /** The wallet that pays, signs, and holds the key that may change Settings. */
   wallet: TxWallet;
   /**
-   * "preview", "preprod", "mainnet", or a devnet's `customNetwork(...)` (see
-   * `resolveNetwork` in ./node.ts). Its slot clock turns the propose/apply
-   * validity ranges into slots, and the local evaluator runs the scripts on it.
+   * "preview", "preprod", "mainnet", or a devnet's `customNetwork(...)`.
    */
   network: NetworkInput;
+  /**
+   * Native Script (object or CBOR hex) backing `authCredential` when it is a
+   * `script` Multisig credential.
+   */
+  authNativeScript?: NativeScript | string;
 };
 
 /**
- * Build the transaction that launches a new Settings instance owned by the
- * wallet's key: it spends a wallet UTxO as the one-shot seed, mints the settings
- * NFT and locks it with `{ pause_protocol: paused }`. Returns the built, UNSIGNED
- * transaction (`await built.sign()` then `await built.submit()`) and the
- * deployment to persist once it is submitted.
+ * Build the transaction that launches a new Settings instance.
+ * Enforces `applyDelay >= 86_400_000` (24h) on Mainnet.
  */
 export async function launchSettings(
   input: SettingsInput & {
     applyDelay?: number;
     paused?: boolean;
     buyoutFeeBps?: number;
+    /** Full bech32 address of the protocol fee collector. Defaults to payer changeAddress. */
     feeCollector?: string;
     maxValidityMs?: number;
+    /** Optional explicit governing credential (defaults to payer's payment key). */
+    authCredential?: Credential;
   },
 ): Promise<{ built: BuiltTx; deployment: SettingsDeployment }> {
+  const applyDelay = input.applyDelay ?? 0;
+  const netId: 0 | 1 = networkConfig(input.network).networkId === 1 ? 1 : 0;
+  const isMainnet = input.network === "mainnet" || netId === 1;
+  if (
+    isMainnet &&
+    applyDelay < MAINNET_MIN_APPLY_DELAY_MS
+  ) {
+    throw new Error(
+      `Mainnet Settings deployment requires applyDelay >= ${MAINNET_MIN_APPLY_DELAY_MS} ms (24 hours); got ${applyDelay}`,
+    );
+  }
+  if (isMainnet && input.authCredential?.kind !== "script") {
+    throw new Error(
+      "Mainnet Settings deployment requires authCredential with kind 'script' (Native Script Multisig)",
+    );
+  }
+  if (isMainnet && !input.feeCollector?.trim()) {
+    throw new Error(
+      "Mainnet Settings deployment requires an explicit feeCollector address",
+    );
+  }
+
   const builder = new TxBuilder({ network: input.network, provider: input.provider });
   const { utxos, changeAddress } = await builder.readPayer(input.wallet);
   const seed = utxos[0];
   if (seed === undefined) throw new Error("No UTxOs found in wallet");
 
-  const authKeyHash = paymentKeyHash(changeAddress);
+  const authCredential: Credential =
+    input.authCredential ?? { kind: "key", hash: paymentKeyHash(changeAddress) };
+
   const deployment: SettingsDeployment = {
     seedUtxo: { txHash: seed.txHash, outputIndex: seed.outputIndex },
-    authKeyHash,
-    applyDelay: input.applyDelay ?? 0,
+    authCredential,
+    ...(authCredential.kind === "key" ? { authKeyHash: authCredential.hash } : {}),
+    applyDelay,
   };
 
   const initialParams: LiquiVestParams = {
     paused: input.paused ?? false,
     buyoutFeeBps: input.buyoutFeeBps ?? 30,
-    feeCollector: input.feeCollector ?? authKeyHash,
+    feeCollector: input.feeCollector ?? changeAddress,
     maxValidityMs: input.maxValidityMs ?? 600_000,
   };
 
-  const parts = launchParts({
-    script: settingsScriptFor(deployment),
-    seedUtxo: toMeshUtxo(seed),
-    datum: {
-      current: protocolSettingsData(initialParams),
-      next: null,
-      nextApply: null,
-    },
-    applyAuth: { kind: "key", hash: authKeyHash },
-    networkId: networkConfig(input.network).networkId === 1 ? 1 : 0,
-  });
+  const { authorizer, extraParts } = nativeAuthContext(
+    authCredential,
+    input.authNativeScript,
+  );
+
+  const parts: PartEntry[] = [
+    ...launchParts({
+      script: settingsScriptFor(deployment),
+      seedUtxo: toMeshUtxo(seed),
+      datum: {
+        current: protocolSettingsData(initialParams),
+        next: null,
+        nextApply: null,
+      },
+      applyAuth: authCredential,
+      authorizer,
+      networkId: netId,
+    }),
+    ...extraParts,
+  ];
   const built = await builder.build(parts, { payer: input.wallet });
   return { built, deployment };
 }
@@ -313,6 +455,7 @@ export async function launchSettings(
 /** A launched Settings instance: read it, propose a change, apply it. */
 export class ProtocolSettings {
   readonly ref: SettingsRef;
+  readonly networkId: 0 | 1;
   private readonly input: SettingsInput;
   private readonly deployment: SettingsDeployment;
   private readonly builder: TxBuilder;
@@ -320,7 +463,8 @@ export class ProtocolSettings {
   constructor(input: SettingsInput & { deployment: SettingsDeployment }) {
     this.input = input;
     this.deployment = input.deployment;
-    this.ref = settingsRefFor(input.deployment, networkConfig(input.network).networkId);
+    this.networkId = networkConfig(input.network).networkId === 1 ? 1 : 0;
+    this.ref = settingsRefFor(input.deployment, this.networkId);
     this.builder = new TxBuilder({ network: input.network, provider: input.provider });
   }
 
@@ -333,7 +477,7 @@ export class ProtocolSettings {
           "Launch it first (`just settings-init`).",
       );
     }
-    return { utxo, ...decodeSettings(utxo.output.plutusData!) };
+    return { utxo, ...decodeSettings(utxo.output.plutusData!, this.networkId) };
   }
 
   /** The current value and any pending proposal. */
@@ -349,22 +493,32 @@ export class ProtocolSettings {
   async proposeParams(
     nextParams: LiquiVestParams,
     now?: number,
+    authNativeScript?: NativeScript | string,
   ): Promise<{ built: BuiltTx; applyAfter: number }> {
     const validFrom = now ?? (await chainTime(this.input.provider));
     const { utxo, datum } = await this.fetch();
+    const auth = resolveAuthCredential(this.deployment);
+    const { authorizer, extraParts } = nativeAuthContext(
+      auth,
+      authNativeScript ?? this.input.authNativeScript,
+    );
     const timing = {
       validFrom,
       applyDelay: this.deployment.applyDelay,
       ttlMs: PROPOSE_TTL_MS,
     };
-    const parts = proposeParts({
-      ...timing,
-      script: settingsScriptFor(this.deployment),
-      settingsUtxo: utxo,
-      datum,
-      newValue: protocolSettingsData(nextParams),
-      proposeAuth: { kind: "key", hash: this.deployment.authKeyHash },
-    });
+    const parts: PartEntry[] = [
+      ...proposeParts({
+        ...timing,
+        script: settingsScriptFor(this.deployment),
+        settingsUtxo: utxo,
+        datum,
+        newValue: protocolSettingsData(nextParams),
+        proposeAuth: auth,
+        authorizer,
+      }),
+      ...extraParts,
+    ];
     const built = await this.builder.build(parts, { payer: this.input.wallet });
     return { built, applyAfter: proposalTiming(timing).nextApply };
   }
@@ -376,9 +530,10 @@ export class ProtocolSettings {
   async proposePaused(
     paused: boolean,
     now?: number,
+    authNativeScript?: NativeScript | string,
   ): Promise<{ built: BuiltTx; applyAfter: number }> {
     const { state } = await this.fetch();
-    return this.proposeParams({ ...state.current, paused }, now);
+    return this.proposeParams({ ...state.current, paused }, now, authNativeScript);
   }
 
   /**
@@ -386,16 +541,28 @@ export class ProtocolSettings {
    * `now` (default: the chain's). Fails if there is none, or if that time has
    * not reached its `applyAfter`. Returns the built, UNSIGNED transaction.
    */
-  async apply(now?: number): Promise<BuiltTx> {
+  async apply(
+    now?: number,
+    authNativeScript?: NativeScript | string,
+  ): Promise<BuiltTx> {
     const validFrom = now ?? (await chainTime(this.input.provider));
     const { utxo, datum } = await this.fetch();
-    const parts = applyParts({
-      script: settingsScriptFor(this.deployment),
-      settingsUtxo: utxo,
-      datum,
-      validFrom,
-      applyAuth: { kind: "key", hash: this.deployment.authKeyHash },
-    });
+    const auth = resolveAuthCredential(this.deployment);
+    const { authorizer, extraParts } = nativeAuthContext(
+      auth,
+      authNativeScript ?? this.input.authNativeScript,
+    );
+    const parts: PartEntry[] = [
+      ...applyParts({
+        script: settingsScriptFor(this.deployment),
+        settingsUtxo: utxo,
+        datum,
+        validFrom,
+        applyAuth: auth,
+        authorizer,
+      }),
+      ...extraParts,
+    ];
     return this.builder.build(parts, { payer: this.input.wallet });
   }
 }

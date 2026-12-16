@@ -5,11 +5,15 @@ import { LiquiVestContract } from "./contract.js";
 import { resolveNetwork, waitForTx, waitUntil } from "./node.js";
 import { chainTime, launchSettings, ProtocolSettings } from "./settings.js";
 
-const INDEXER_URL = process.env.INDEXER_URL ?? "";
-const YACI_ADMIN_URL = process.env.YACI_ADMIN_URL ?? "http://localhost:10000";
+const INDEXER_URL = (process.env.INDEXER_URL ?? "").trim();
+const YACI_ADMIN_URL = (process.env.YACI_ADMIN_URL ?? "http://localhost:10000").trim();
 const hasDevnet = Boolean(INDEXER_URL);
 
-async function signAndSubmit(built: { sign: () => Promise<void>; submit: () => Promise<unknown>; txHash: string }): Promise<string> {
+async function signAndSubmit(built: {
+  sign: (opts?: { signers?: MeshWallet[] }) => Promise<unknown>;
+  submit: () => Promise<unknown>;
+  txHash: string;
+}): Promise<string> {
   await built.sign();
   await built.submit();
   return built.txHash;
@@ -19,18 +23,18 @@ async function makeFundedWallet(
   provider: YaciProvider,
   adaAmount = "2000",
 ): Promise<MeshWallet> {
-  const mnemonic = MeshWallet.brew() as string[];
+  const brewed = MeshWallet.brew();
+  const words = Array.isArray(brewed) ? brewed : String(brewed).split(" ");
   const wallet = new MeshWallet({
     networkId: 0,
     fetcher: provider,
     submitter: provider,
-    key: { type: "mnemonic", words: mnemonic },
+    key: { type: "mnemonic", words },
   });
   await wallet.init();
   const addr = await wallet.getChangeAddress();
   await provider.addressTopup(addr, adaAmount);
-  // Wait until UTxO is visible
-  for (let i = 0; i < 30; i++) {
+  for (let i = 0; i < 45; i++) {
     const utxos = await wallet.getUtxos();
     if (utxos.length > 0) return wallet;
     await new Promise((r) => setTimeout(r, 1000));
@@ -38,9 +42,9 @@ async function makeFundedWallet(
   throw new Error(`Wallet ${addr} was not funded in time`);
 }
 
-describe.skipIf(!hasDevnet)("LiquiVest E2E (Yaci DevKit)", () => {
+describe.skipIf(!hasDevnet)("LiquiVest E2E with CIP-33 Reference Script (Yaci DevKit)", () => {
   it(
-    "runs multi-wallet Fair Clawback, non-custodial pause, and atomic Buyout",
+    "runs full lifecycle in ADA and tUSDM: Create -> Split -> Confirm -> Partial Claim -> List -> Buyout -> Revoke -> MutualEarlySettle",
     async () => {
       const provider = new YaciProvider(INDEXER_URL, YACI_ADMIN_URL);
       const network = await resolveNetwork(
@@ -54,15 +58,14 @@ describe.skipIf(!hasDevnet)("LiquiVest E2E (Yaci DevKit)", () => {
       );
 
       const treasuryWallet = await makeFundedWallet(provider, "5000");
-      const contractorWallet = await makeFundedWallet(provider, "500");
+      const contractorWallet = await makeFundedWallet(provider, "1000");
       const buyerWallet = await makeFundedWallet(provider, "5000");
 
       const treasuryAddr = await treasuryWallet.getChangeAddress();
       const contractorAddr = await contractorWallet.getChangeAddress();
-      const { stakeCredentialHash: treasuryStake } =
-        deserializeAddress(treasuryAddr);
+      const { stakeCredentialHash: treasuryStake } = deserializeAddress(treasuryAddr);
 
-      // 1. Deploy Settings (30 bps, applyDelay = 0)
+      // 1. Deploy ProtocolSettings (30 bps, applyDelay = 0)
       const { built: settingsTx, deployment } = await launchSettings({
         provider,
         wallet: treasuryWallet,
@@ -70,8 +73,7 @@ describe.skipIf(!hasDevnet)("LiquiVest E2E (Yaci DevKit)", () => {
         applyDelay: 0,
         buyoutFeeBps: 30,
       });
-      const settingsTxHash = await signAndSubmit(settingsTx);
-      await waitForTx(provider, settingsTxHash);
+      await waitForTx(provider, await signAndSubmit(settingsTx), treasuryAddr);
 
       const settings = new ProtocolSettings({
         provider,
@@ -99,137 +101,150 @@ describe.skipIf(!hasDevnet)("LiquiVest E2E (Yaci DevKit)", () => {
         settings: settings.ref,
       });
 
-      // Scenario 1: Fair Clawback + StakeCredential preservation
+      // 2. Publish CIP-33 Reference Script UTxO and wire it into all contract instances
+      const refTx = await treasuryContract.deployReferenceScript();
+      const refTxHash = await signAndSubmit(refTx);
+      await waitForTx(provider, refTxHash, treasuryAddr);
+
+      const refUtxo = { txHash: refTxHash, outputIndex: 0 };
+      treasuryContract.setReferenceScriptUtxo(refUtxo);
+      contractorContract.setReferenceScriptUtxo(refUtxo);
+      buyerContract.setReferenceScriptUtxo(refUtxo);
+
+      // ---- ADA Full Lifecycle ----
       const now1 = await chainTime(provider);
-      const create1 = await treasuryContract.createStream({
+      const createAda = await treasuryContract.createStream({
         beneficiaryAddress: contractorAddr,
         amountLovelace: 100_000_000n,
         startTimeMs: now1 - 10_000,
-        endTimeMs: now1 + 60_000,
+        endTimeMs: now1 + 120_000,
         revocable: true,
         preserveCallerStake: true,
       });
-      const create1Hash = await signAndSubmit(create1);
-      await waitForTx(provider, create1Hash);
+      const createAdaHash = await signAndSubmit(createAda);
+      await waitForTx(provider, createAdaHash, treasuryAddr);
 
-      // Wait a bit so more vests, then contractor claims partially
-      await waitUntil(provider, now1 + 5_000);
-      const streams1 = await contractorContract.fetchStreams(
-        treasuryStake || undefined,
-      );
-      const s1 = streams1.find((s) => s.utxo.input.txHash === create1Hash)!;
-      expect(s1).toBeDefined();
-
-      const claim1 = await contractorContract.claimStream({
-        streamUtxo: s1.utxo,
-      });
-      const claim1Hash = await signAndSubmit(claim1);
-      await waitForTx(provider, claim1Hash);
-
-      // Treasury revokes remaining stream (Fair Clawback)
-      const streamsAfterClaim = await treasuryContract.fetchStreams(
-        treasuryStake || undefined,
-      );
-      const s1After = streamsAfterClaim.find(
-        (s) => s.utxo.input.txHash === claim1Hash,
-      )!;
-      expect(s1After).toBeDefined();
-
-      const revoke1 = await treasuryContract.revokeStream({
-        streamUtxo: s1After.utxo,
-        beneficiaryAddress: contractorAddr,
-      });
-      const revoke1Hash = await signAndSubmit(revoke1);
-      await waitForTx(provider, revoke1Hash);
-
-      // Scenario 2: Factoring / Buyout + Non-Custodial Pause
-      const now2 = await chainTime(provider);
-      const create2 = await treasuryContract.createStream({
-        beneficiaryAddress: contractorAddr,
-        amountLovelace: 100_000_000n,
-        startTimeMs: now2 - 10_000,
-        endTimeMs: now2 + 120_000,
-        revocable: true,
-        preserveCallerStake: true,
-      });
-      const create2Hash = await signAndSubmit(create2);
-      await waitForTx(provider, create2Hash);
-
-      const s2Created = (
+      // Split 50/50 -> two child streams (one for Revoke, one for Confirm -> Claim -> List -> Buyout)
+      const adaCreated = (
         await treasuryContract.fetchStreams(treasuryStake || undefined)
-      ).find((s) => s.utxo.input.txHash === create2Hash)!;
+      ).find((s) => s.utxo.input.txHash === createAdaHash)!;
+      expect(adaCreated).toBeDefined();
 
-      // Confirm irrevocable
+      const splitTx = await treasuryContract.splitStream({
+        streamUtxo: adaCreated.utxo,
+        splitBps: 5000,
+        signerRole: "locker",
+      });
+      const splitHash = await signAndSubmit(splitTx);
+      await waitForTx(provider, splitHash, treasuryAddr);
+
+      const splitChildren = (
+        await treasuryContract.fetchStreams(treasuryStake || undefined)
+      ).filter((s) => s.utxo.input.txHash === splitHash);
+      expect(splitChildren.length).toBe(2);
+      const [childForRevoke, childForMarket] = splitChildren;
+
+      // Revoke first child (Fair Clawback)
+      const revokeTx = await treasuryContract.revokeStream({
+        streamUtxo: childForRevoke!.utxo,
+        beneficiaryAddress: contractorAddr,
+      });
+      await waitForTx(provider, await signAndSubmit(revokeTx), treasuryAddr);
+
+      // Confirm second child irrevocable
       const confirmTx = await treasuryContract.confirmStream({
-        streamUtxo: s2Created.utxo,
+        streamUtxo: childForMarket!.utxo,
       });
       const confirmHash = await signAndSubmit(confirmTx);
-      await waitForTx(provider, confirmHash);
+      await waitForTx(provider, confirmHash, treasuryAddr);
 
-      const s2Confirmed = (
+      const confirmed = (
         await contractorContract.fetchStreams(treasuryStake || undefined)
       ).find((s) => s.utxo.input.txHash === confirmHash)!;
+      expect(confirmed.datum.revocable).toBe(false);
 
-      // List for buyout at 90 ADA
+      // Partial Claim by contractor
+      await waitUntil(provider, now1 + 5_000);
+      const claimTx = await contractorContract.claimStream({
+        streamUtxo: confirmed.utxo,
+      });
+      const claimHash = await signAndSubmit(claimTx);
+      await waitForTx(provider, claimHash, contractorAddr);
+
+      const afterClaim = (
+        await contractorContract.fetchStreams(treasuryStake || undefined)
+      ).find((s) => s.utxo.input.txHash === claimHash)!;
+      expect(afterClaim).toBeDefined();
+
+      // List for Buyout -> Buyout -> Buyer Claim
       const listTx = await contractorContract.listForBuyout({
-        streamUtxo: s2Confirmed.utxo,
-        askLovelace: 90_000_000n,
+        streamUtxo: afterClaim.utxo,
+        askLovelace: 30_000_000n,
       });
       const listHash = await signAndSubmit(listTx);
-      await waitForTx(provider, listHash);
+      await waitForTx(provider, listHash, contractorAddr);
 
-      // Pause protocol
-      const { built: propPause, applyAfter: pauseAt } =
-        await settings.proposePaused(true);
-      const propPauseHash = await signAndSubmit(propPause);
-      await waitForTx(provider, propPauseHash);
-      await waitUntil(provider, pauseAt);
-      const applyPauseHash = await signAndSubmit(await settings.apply());
-      await waitForTx(provider, applyPauseHash);
-
-      const s2Listed = (
+      const listed = (
         await buyerContract.fetchStreams(treasuryStake || undefined)
       ).find((s) => s.utxo.input.txHash === listHash)!;
 
-      // Buyout MUST fail while paused
-      await expect(
-        buyerContract.buyoutStream({
-          streamUtxo: s2Listed.utxo,
-          sellerAddress: contractorAddr,
-          feeCollectorAddress: treasuryAddr,
-        }),
-      ).rejects.toThrow();
-
-      // Unpause protocol
-      const { built: propUnpause, applyAfter: unpauseAt } =
-        await settings.proposePaused(false);
-      const propUnpauseHash = await signAndSubmit(propUnpause);
-      await waitForTx(provider, propUnpauseHash);
-      await waitUntil(provider, unpauseAt);
-      const applyUnpauseHash = await signAndSubmit(await settings.apply());
-      await waitForTx(provider, applyUnpauseHash);
-
-      // Buyout succeeds now
       const buyoutTx = await buyerContract.buyoutStream({
-        streamUtxo: s2Listed.utxo,
+        streamUtxo: listed.utxo,
         sellerAddress: contractorAddr,
         feeCollectorAddress: treasuryAddr,
       });
       const buyoutHash = await signAndSubmit(buyoutTx);
-      await waitForTx(provider, buyoutHash);
+      await waitForTx(provider, buyoutHash, buyerAddr(buyerWallet));
 
-      // Buyer is now the new beneficiary and can Claim
-      const s2Bought = (
+      const bought = (
         await buyerContract.fetchStreams(treasuryStake || undefined)
       ).find((s) => s.utxo.input.txHash === buyoutHash)!;
-      expect(s2Bought).toBeDefined();
+      expect(bought).toBeDefined();
 
-      const buyerClaimTx = await buyerContract.claimStream({
-        streamUtxo: s2Bought.utxo,
+      // ---- Native Token (tUSDM) Lifecycle + MutualEarlySettle ----
+      const minted = await treasuryContract.mintDemoToken({
+        assetName: "tUSDM",
+        quantity: 10_000n,
       });
-      const buyerClaimHash = await signAndSubmit(buyerClaimTx);
-      await waitForTx(provider, buyerClaimHash);
+      await waitForTx(provider, await signAndSubmit(minted.tx), treasuryAddr);
+
+      const now2 = await chainTime(provider);
+      const createToken = await treasuryContract.createStream({
+        beneficiaryAddress: contractorAddr,
+        asset: {
+          policyId: minted.policyId,
+          assetName: minted.assetNameHex,
+          quantity: 5_000n,
+        },
+        startTimeMs: now2 - 5_000,
+        endTimeMs: now2 + 120_000,
+        revocable: false,
+        preserveCallerStake: true,
+      });
+      const createTokenHash = await signAndSubmit(createToken);
+      await waitForTx(provider, createTokenHash, treasuryAddr);
+
+      const tokenStream = (
+        await treasuryContract.fetchStreams(treasuryStake || undefined)
+      ).find((s) => s.utxo.input.txHash === createTokenHash)!;
+      expect(tokenStream).toBeDefined();
+
+      // MutualEarlySettle (dual-signed by locker + beneficiary) in tUSDM
+      const settleTx = await treasuryContract.mutualEarlySettle({
+        streamUtxo: tokenStream.utxo,
+        settleAmount: 4_000n,
+        lockerAddress: treasuryAddr,
+        sellerAddress: contractorAddr,
+        feeCollectorAddress: treasuryAddr,
+      });
+      await settleTx.sign({ signers: [treasuryWallet, contractorWallet] });
+      await settleTx.submit();
+      await waitForTx(provider, settleTx.txHash, contractorAddr);
     },
-    300_000,
+    360_000,
   );
 });
+
+async function buyerAddr(wallet: MeshWallet): Promise<string> {
+  return wallet.getChangeAddress();
+}

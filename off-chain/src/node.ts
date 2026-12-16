@@ -12,6 +12,7 @@ import {
 
 import { LiquiVestContract } from "./contract.js";
 import { chainTime, ProtocolSettings, type SettingsDeployment } from "./settings.js";
+import { strictUtxoReads } from "./strict-provider.js";
 
 // Node-only helpers: reading configuration from the environment, persisting the
 // Settings deployment, and wiring up a provider + wallet. Importing this in a
@@ -152,15 +153,17 @@ export function loadEnv(
 export function createProvider(config: ProviderConfig): ChainProvider {
   if (config.kind === "yaci") {
     // Two-arg form wires up the faucet/topup admin API when available.
-    return config.adminUrl
+    const yaci = config.adminUrl
       ? new YaciProvider(config.url, config.adminUrl)
       : new YaciProvider(config.url);
+    return strictUtxoReads(yaci);
   }
   if (config.kind === "koios") {
     const network = toKoiosNetwork(config.network);
-    return config.apiKey
+    const koios = config.apiKey
       ? new KoiosProvider(network, config.apiKey)
       : new KoiosProvider(network);
+    return strictUtxoReads(koios);
   }
   if (config.url) {
     const bf = new BlockfrostProvider(config.url);
@@ -178,9 +181,9 @@ export function createProvider(config: ProviderConfig): ChainProvider {
         }
       }
     }
-    return bf;
+    return strictUtxoReads(bf);
   }
-  return new BlockfrostProvider(config.projectId ?? "");
+  return strictUtxoReads(new BlockfrostProvider(config.projectId ?? ""));
 }
 
 /**

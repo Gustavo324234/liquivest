@@ -130,15 +130,14 @@ function parseBool(value: string | boolean | undefined, name: string): boolean |
 function parseFeeCollector(value: string | undefined): string | undefined {
   if (value === undefined) return undefined;
   const v = value.trim();
-  if (/^[0-9a-fA-F]{56}$/.test(v)) return v.toLowerCase();
   try {
-    const { pubKeyHash } = deserializeAddress(v);
-    if (!pubKeyHash || !/^[0-9a-fA-F]{56}$/.test(pubKeyHash)) {
-      throw new Error("missing pubKeyHash");
+    const info = deserializeAddress(v);
+    if (!info.pubKeyHash && !info.scriptHash) {
+      throw new Error("missing payment credential");
     }
-    return pubKeyHash.toLowerCase();
+    return v;
   } catch {
-    throw new Error("fee-collector must be a 28-byte key hash (56 hex chars) or a bech32 address with a payment key");
+    throw new Error("fee-collector must be a valid bech32 Cardano address");
   }
 }
 
@@ -293,12 +292,24 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (cmd === "deploy-ref-script") {
+    const [recipientAddress, lovelaceStr] = args;
+    const built = await contract.deployReferenceScript({
+      recipientAddress: recipientAddress || undefined,
+      lovelace: lovelaceStr ? BigInt(lovelaceStr) : undefined,
+    });
+    const out = await (await built.sign()).submit();
+    console.log(`CIP-33 Reference Script deployed: ${out.txHash}#0`);
+    await waitForTx(provider, out.txHash);
+    return;
+  }
+
   if (cmd === "streams") {
     const stakeHash = args[0];
     const streams = await contract.fetchStreams(stakeHash);
     for (const s of streams) {
       console.log(
-        `${s.utxo.input.txHash}#${s.utxo.input.outputIndex} | ${lovelaceOfUtxo(s.utxo)} lovelace | revocable=${s.datum.revocable} | buyoutAsk=${s.datum.buyoutAsk ?? "none"}`,
+        `${s.utxo.input.txHash}#${s.utxo.input.outputIndex} | ${lovelaceOfUtxo(s.utxo)} lovelace | revocable=${s.datum.revocable} | buyoutAsk=${s.datum.buyout?.askAmount ?? "none"}`,
       );
     }
     return;
@@ -383,19 +394,6 @@ async function main(): Promise<void> {
     return;
   }
 
-  if (cmd === "top-up") {
-    const [txHash, addedLovelace, stakeHash] = args;
-    const s = await findStreamUtxoByTxHash(contract, txHash, stakeHash);
-    const built = await contract.topUp({
-      streamUtxo: s.utxo,
-      addedLovelace: BigInt(addedLovelace),
-    });
-    const outTx = await (await built.sign()).submit();
-    console.log(`Stream topped up: ${outTx.txHash}`);
-    await waitForTx(provider, outTx.txHash);
-    return;
-  }
-
   if (cmd === "transfer") {
     const [txHash, newBeneficiaryPkh, stakeHash] = args;
     const s = await findStreamUtxoByTxHash(contract, txHash, stakeHash);
@@ -451,36 +449,6 @@ async function main(): Promise<void> {
     return;
   }
 
-  if (cmd === "accept-offer") {
-    const [
-      txHash,
-      priceLovelace,
-      buyerKeyHash,
-      sellerAddress,
-      feeCollectorAddress,
-      stakeHash,
-    ] = args;
-    if (!priceLovelace || !buyerKeyHash) {
-      throw new Error("Usage: accept-offer <txHash> <priceLovelace> <buyerKeyHash> [sellerAddress] [feeCollectorAddress] [stakeHash]");
-    }
-    const s = await findStreamUtxoByTxHash(contract, txHash, stakeHash);
-    const seller = contract.resolveSellerAddress(s.datum, sellerAddress);
-    const feeCollector = await contract.resolveFeeCollectorAddress(feeCollectorAddress);
-    console.log(`Using seller: ${seller}`);
-    console.log(`Using fee collector: ${feeCollector.address}`);
-    const built = await contract.acceptOffer({
-      streamUtxo: s.utxo,
-      priceLovelace: BigInt(priceLovelace),
-      sellerAddress: seller,
-      feeCollectorAddress: feeCollector.address,
-      buyerKeyHash,
-    });
-    const outTx = await (await built.sign()).submit();
-    console.log(`Accepted offer: ${outTx.txHash}`);
-    await waitForTx(provider, outTx.txHash);
-    return;
-  }
-
   if (cmd === "split") {
     const [txHash, splitBpsStr, stakeHash] = args;
     if (!txHash || !splitBpsStr) {
@@ -498,14 +466,18 @@ async function main(): Promise<void> {
   }
 
   if (cmd === "mutual-settle") {
-    const [txHash, settleLovelace, stakeHash] = args;
-    if (!txHash || !settleLovelace) {
-      throw new Error("Usage: mutual-settle <txHash> <settleLovelace> [stakeHash]");
+    const [txHash, settleAmountStr, lockerAddressArg, stakeHash] = args;
+    if (!txHash || !settleAmountStr) {
+      throw new Error(
+        "Usage: mutual-settle <txHash> <settleAmount> [lockerAddress] [stakeHash]",
+      );
     }
     const s = await findStreamUtxoByTxHash(contract, txHash, stakeHash);
+    const lockerAddress = lockerAddressArg ?? (await wallet.getChangeAddress());
     const built = await contract.mutualEarlySettle({
       streamUtxo: s.utxo,
-      settleLovelace: BigInt(settleLovelace),
+      settleAmount: BigInt(settleAmountStr),
+      lockerAddress,
     });
     const outTx = await (await built.sign()).submit();
     console.log(`Mutually settled stream early: ${outTx.txHash}`);

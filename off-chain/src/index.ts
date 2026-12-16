@@ -10,3 +10,6 @@
 export * from "./contract.js";
 export * from "./settings.js";
 export * from "./treasury.js";
+export * from "./strict-provider.js";
+export * from "./signed-request.js";
+export * from "./verify-settlement.js";
