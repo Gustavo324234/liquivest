@@ -19,6 +19,7 @@ import { createChainAdapter, type ChainAdapter } from "./chain.js";
 import { loadConfig, type ServerConfig } from "./config.js";
 import { openDatabase, type LiquiVestDb } from "./db.js";
 import { createDemoService, type DemoService } from "./demo.js";
+import { createRateLimiter } from "./ratelimit.js";
 import { registerDemoRoutes } from "./routes/demo.js";
 import { handleProviderProxy } from "./routes/provider.js";
 import {
@@ -40,6 +41,44 @@ export type AppDeps = {
 
 export function createApp(deps: AppDeps): Hono {
   const app = new Hono();
+
+  // VF-21: explicit CORS allow-list. Empty means same-origin only.
+  app.use("*", async (c, next) => {
+    const origin = c.req.header("origin");
+    const allowed = origin && deps.config.allowedOrigins.includes(origin);
+    if (c.req.method === "OPTIONS" && allowed) {
+      return c.body(null, 204, {
+        "access-control-allow-origin": origin,
+        "access-control-allow-methods": "GET,POST,OPTIONS",
+        "access-control-allow-headers":
+          "content-type,x-liquivest-signature,x-liquivest-key,x-liquivest-message-hex",
+        "access-control-max-age": "600",
+        vary: "Origin",
+      });
+    }
+    await next();
+    c.header("x-content-type-options", "nosniff");
+    if (allowed && origin) {
+      c.header("access-control-allow-origin", origin);
+      c.header("vary", "Origin");
+    }
+    if (
+      c.req.path.startsWith("/api/settlements") ||
+      c.req.path.startsWith("/api/demo")
+    ) {
+      c.header("cache-control", "no-store");
+    }
+  });
+
+  // VF-18: rate limit /api/* except /health.
+  app.use(
+    "/api/*",
+    createRateLimiter({
+      getPerMin: deps.config.rateLimit.getPerMin,
+      postPerMin: deps.config.rateLimit.postPerMin,
+      trustProxy: deps.config.trustProxy,
+    }),
+  );
 
   app.get("/health", (c) =>
     c.json({

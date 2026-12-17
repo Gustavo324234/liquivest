@@ -115,7 +115,28 @@ describe("loadConfig", () => {
     expect(config.networks.preprod!.demo).toEqual({
       mnemonic: Array(12).fill("word"),
       dailyLimitLovelace: 25_000_000,
+      globalDailyLimitLovelace: 500_000_000,
     });
+  });
+
+  it("parses rate limits, proxy trust and the CORS allow-list", () => {
+    const config = loadConfig(
+      baseEnv({
+        LIQUIVEST_RATE_LIMIT_GET_PER_MIN: "60",
+        LIQUIVEST_RATE_LIMIT_POST_PER_MIN: "5",
+        LIQUIVEST_TRUST_PROXY: "1",
+        LIQUIVEST_ALLOWED_ORIGINS: "https://app.example, https://app.example/",
+      }),
+    );
+    expect(config.rateLimit).toEqual({ getPerMin: 60, postPerMin: 5 });
+    expect(config.trustProxy).toBe(true);
+    expect(config.allowedOrigins).toEqual(["https://app.example"]);
+  });
+
+  it("rejects wildcard CORS origins", () => {
+    expect(() =>
+      loadConfig(baseEnv({ LIQUIVEST_ALLOWED_ORIGINS: "*" })),
+    ).toThrow(ConfigError);
   });
 
   it("rejects unknown networks and indexers", () => {

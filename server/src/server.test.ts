@@ -9,13 +9,18 @@ import { cst, mConStr, mOutputReference, serializeData } from "@meshsdk/core";
 import type { OutRef } from "./chain.js";
 import { loadConfig } from "./config.js";
 import { openDatabase } from "./db.js";
-import type { DemoService } from "./demo.js";
+import {
+  DemoValidationError,
+  validateDemoSettleTarget,
+  type DemoService,
+} from "./demo.js";
 import { createApp } from "./index.js";
 import {
   makeFakeChain,
   makeIdentity,
   makeStreamDatum,
   makeStreamUtxo,
+  scriptAddress,
   signedRequestHeaders,
   type TestIdentity,
 } from "./test-support/cip8.js";
@@ -195,7 +200,7 @@ async function offerSettlement(
   txCbor: string,
   lockerAddress: string = ctx.locker.address,
 ) {
-  const body = { txCbor, lockerAddress };
+  const body = { settlementId: id, txCbor, lockerAddress };
   const { headers } = await signedRequestHeaders({
     identity: ctx.beneficiary,
     action: "settlement:offer",
@@ -427,7 +432,7 @@ describe("demo sandbox (LV-16)", () => {
   it("enforces the daily faucet cap and serves stream/settle in preprod", async () => {
     const config = preprodConfig({
       LIQUIVEST_DEMO_MNEMONIC: MNEMONIC,
-      LIQUIVEST_DEMO_DAILY_CAP_LOVELACE: "50000000",
+      LIQUIVEST_DEMO_DAILY_CAP_LOVELACE: "70000000",
     });
     const db = openDatabase(":memory:", { nonceCleanupIntervalMs: 0 });
     const service = demoServiceStub();
@@ -521,6 +526,213 @@ describe("demo sandbox (LV-16)", () => {
 
       const unknown = await app.request("/api/demo/unknown", { method: "POST" });
       expect(unknown.status).toBe(404);
+    } finally {
+      db.close();
+    }
+  });
+  it("enforces the global daily demo cap across distinct wallets (VF-19)", async () => {
+    const config = preprodConfig({
+      LIQUIVEST_DEMO_MNEMONIC: MNEMONIC,
+      LIQUIVEST_DEMO_DAILY_CAP_LOVELACE: "50000000",
+      LIQUIVEST_DEMO_GLOBAL_CAP_LOVELACE: "30000000",
+    });
+    const db = openDatabase(":memory:", { nonceCleanupIntervalMs: 0 });
+    const service = demoServiceStub();
+    const first = makeIdentity(0);
+    const second = makeIdentity(0);
+    try {
+      const app = createApp({ config, db, demoService: service });
+      const fund = async (identity: TestIdentity) => {
+        const body = { address: identity.address };
+        const { headers } = await signedRequestHeaders({
+          identity,
+          action: "demo:fund",
+          network: "preprod",
+          body,
+        });
+        return post(app, "/api/demo/fund", headers, body);
+      };
+      expect((await fund(first)).status).toBe(200);
+      expect((await fund(second)).status).toBe(429);
+      expect(service.fund).toHaveBeenCalledTimes(1);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("counts demo stream against the daily cap (VF-19)", async () => {
+    const config = preprodConfig({
+      LIQUIVEST_DEMO_MNEMONIC: MNEMONIC,
+      LIQUIVEST_DEMO_DAILY_CAP_LOVELACE: "30000000",
+      LIQUIVEST_DEMO_GLOBAL_CAP_LOVELACE: "500000000",
+    });
+    const db = openDatabase(":memory:", { nonceCleanupIntervalMs: 0 });
+    const service = demoServiceStub();
+    const identity = makeIdentity(0);
+    try {
+      const app = createApp({ config, db, demoService: service });
+      const fundBody = { address: identity.address };
+      const fundHeaders = await signedRequestHeaders({
+        identity,
+        action: "demo:fund",
+        network: "preprod",
+        body: fundBody,
+      });
+      expect((await post(app, "/api/demo/fund", fundHeaders.headers, fundBody)).status).toBe(200);
+
+      const streamBody = { address: identity.address };
+      const streamHeaders = await signedRequestHeaders({
+        identity,
+        action: "demo:stream",
+        network: "preprod",
+        body: streamBody,
+      });
+      const streamRes = await post(
+        app,
+        "/api/demo/stream",
+        streamHeaders.headers,
+        streamBody,
+      );
+      expect(streamRes.status).toBe(429);
+      expect(service.stream).not.toHaveBeenCalled();
+    } finally {
+      db.close();
+    }
+  });
+
+  it("rejects a demo settle on a foreign stream (VF-19)", async () => {
+    const demo = makeIdentity(0);
+    const beneficiary = makeIdentity(0);
+    const stranger = makeIdentity(0);
+    const datum = makeStreamDatum({ locker: demo, beneficiary });
+    const script = scriptAddress(SCRIPT_HASH);
+
+    expect(() =>
+      validateDemoSettleTarget({
+        datum,
+        streamAddress: script,
+        demoAddress: demo.address,
+        beneficiaryAddress: beneficiary.address,
+        scriptHash: SCRIPT_HASH,
+      }),
+    ).not.toThrow();
+    expect(() =>
+      validateDemoSettleTarget({
+        datum,
+        streamAddress: script,
+        demoAddress: demo.address,
+        beneficiaryAddress: stranger.address,
+        scriptHash: SCRIPT_HASH,
+      }),
+    ).toThrow(DemoValidationError);
+    expect(() =>
+      validateDemoSettleTarget({
+        datum,
+        streamAddress: beneficiary.address,
+        demoAddress: demo.address,
+        beneficiaryAddress: beneficiary.address,
+        scriptHash: SCRIPT_HASH,
+      }),
+    ).toThrow(DemoValidationError);
+    expect(() =>
+      validateDemoSettleTarget({
+        datum,
+        streamAddress: script,
+        demoAddress: stranger.address,
+        beneficiaryAddress: beneficiary.address,
+        scriptHash: SCRIPT_HASH,
+      }),
+    ).toThrow(DemoValidationError);
+
+    const config = preprodConfig({ LIQUIVEST_DEMO_MNEMONIC: MNEMONIC });
+    const db = openDatabase(":memory:", { nonceCleanupIntervalMs: 0 });
+    const service = demoServiceStub();
+    service.settle.mockRejectedValueOnce(
+      new DemoValidationError(
+        "Stream beneficiary does not match beneficiaryAddress",
+      ),
+    );
+    try {
+      const app = createApp({ config, db, demoService: service });
+      const body = {
+        address: beneficiary.address,
+        streamRef: { txHash: TX_HASH, outputIndex: 0 },
+        settleAmount: "6000000",
+      };
+      const { headers } = await signedRequestHeaders({
+        identity: beneficiary,
+        action: "demo:settle",
+        network: "preprod",
+        body,
+      });
+      const res = await post(app, "/api/demo/settle", headers, body);
+      expect(res.status).toBe(400);
+    } finally {
+      db.close();
+    }
+  });
+});
+
+describe("server hardening (VF-18, VF-21)", () => {
+  const settings = {
+    feeCollectorAddress: "addr_test1collector",
+    buyoutFeeBps: 0,
+    paused: false,
+  };
+
+  it("returns 429 on request 121 for the same IP and leaves other IPs alone", async () => {
+    const config = preprodConfig();
+    const db = openDatabase(":memory:", { nonceCleanupIntervalMs: 0 });
+    try {
+      const app = createApp({ config, db, chain: makeFakeChain({ settings }) });
+      const env = (ip: string) => ({
+        incoming: { socket: { remoteAddress: ip } },
+      });
+      for (let i = 0; i < 120; i++) {
+        const res = await app.request("/api/config", {}, env("1.1.1.1"));
+        expect(res.status).toBe(200);
+      }
+      const limited = await app.request("/api/config", {}, env("1.1.1.1"));
+      expect(limited.status).toBe(429);
+      expect(limited.headers.get("retry-after")).toBeTruthy();
+      const other = await app.request("/api/config", {}, env("2.2.2.2"));
+      expect(other.status).toBe(200);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("sets CORS only for allow-listed origins and adds security headers", async () => {
+    const config = preprodConfig({
+      LIQUIVEST_ALLOWED_ORIGINS: "https://app.example",
+    });
+    const db = openDatabase(":memory:", { nonceCleanupIntervalMs: 0 });
+    try {
+      const app = createApp({ config, db, chain: makeFakeChain({ settings }) });
+      const good = await app.request("/api/config", {
+        headers: { origin: "https://app.example" },
+      });
+      expect(good.headers.get("access-control-allow-origin")).toBe(
+        "https://app.example",
+      );
+      expect(good.headers.get("x-content-type-options")).toBe("nosniff");
+
+      const bad = await app.request("/api/config", {
+        headers: { origin: "https://evil.example" },
+      });
+      expect(bad.headers.get("access-control-allow-origin")).toBeNull();
+
+      const preflight = await app.request("/api/settlements/preprod/abc", {
+        method: "OPTIONS",
+        headers: { origin: "https://app.example" },
+      });
+      expect(preflight.status).toBe(204);
+      expect(preflight.headers.get("access-control-allow-origin")).toBe(
+        "https://app.example",
+      );
+
+      const settlement = await app.request("/api/settlements/preprod/abc");
+      expect(settlement.headers.get("cache-control")).toBe("no-store");
     } finally {
       db.close();
     }

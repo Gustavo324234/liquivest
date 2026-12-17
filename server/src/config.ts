@@ -31,6 +31,12 @@ export type IndexerConfig = {
 export type DemoConfig = {
   mnemonic: string[];
   dailyLimitLovelace: number;
+  globalDailyLimitLovelace: number;
+};
+
+export type RateLimitConfig = {
+  getPerMin: number;
+  postPerMin: number;
 };
 
 export type NetworkConfig = {
@@ -53,6 +59,10 @@ export type ServerConfig = {
   host: string;
   databasePath: string;
   networks: Partial<Record<NetworkName, NetworkConfig>>;
+  rateLimit: RateLimitConfig;
+  trustProxy: boolean;
+  /** Explicit CORS allow-list. Empty means same-origin only (no CORS headers). */
+  allowedOrigins: string[];
 };
 
 type Env = Record<string, string | undefined>;
@@ -63,6 +73,9 @@ const DEFAULT_DB_PATH = "./data/liquivest.sqlite";
 const DEFAULT_NETWORKS = "preprod";
 const DEFAULT_INDEXER_ORDER = "kupo,blockfrost,koios";
 const DEFAULT_DEMO_DAILY_CAP_LOVELACE = 50_000_000;
+const DEFAULT_DEMO_GLOBAL_CAP_LOVELACE = 500_000_000;
+const DEFAULT_RATE_LIMIT_GET_PER_MIN = 120;
+const DEFAULT_RATE_LIMIT_POST_PER_MIN = 20;
 
 const HEX_56 = /^[0-9a-f]{56}$/i;
 const BECH32_BODY = /^[02-9ac-hj-np-z]+$/;
@@ -231,16 +244,65 @@ function parseEnabledNetworks(env: Env): NetworkName[] {
   return result;
 }
 
-function parseDailyCap(env: Env): number {
-  const raw = read(env, "LIQUIVEST_DEMO_DAILY_CAP_LOVELACE");
-  if (!raw) return DEFAULT_DEMO_DAILY_CAP_LOVELACE;
+function parsePositiveInt(env: Env, name: string, fallback: number): number {
+  const raw = read(env, name);
+  if (!raw) return fallback;
   const value = Number(raw);
   if (!Number.isSafeInteger(value) || value <= 0) {
-    throw new ConfigError(
-      "LIQUIVEST_DEMO_DAILY_CAP_LOVELACE must be a positive integer",
-    );
+    throw new ConfigError(`${name} must be a positive integer`);
   }
   return value;
+}
+
+function parseDailyCap(env: Env): number {
+  return parsePositiveInt(
+    env,
+    "LIQUIVEST_DEMO_DAILY_CAP_LOVELACE",
+    DEFAULT_DEMO_DAILY_CAP_LOVELACE,
+  );
+}
+
+function parseDemoGlobalCap(env: Env): number {
+  return parsePositiveInt(
+    env,
+    "LIQUIVEST_DEMO_GLOBAL_CAP_LOVELACE",
+    DEFAULT_DEMO_GLOBAL_CAP_LOVELACE,
+  );
+}
+
+function parseTrustProxy(env: Env): boolean {
+  const raw = read(env, "LIQUIVEST_TRUST_PROXY").toLowerCase();
+  return raw === "1" || raw === "true";
+}
+
+function parseAllowedOrigins(env: Env): string[] {
+  const raw = read(env, "LIQUIVEST_ALLOWED_ORIGINS");
+  if (!raw) return [];
+  const origins: string[] = [];
+  for (const part of raw.split(",")) {
+    const value = part.trim();
+    if (!value) continue;
+    if (value.includes("*")) {
+      throw new ConfigError(
+        "LIQUIVEST_ALLOWED_ORIGINS must not contain wildcards",
+      );
+    }
+    let parsed: URL;
+    try {
+      parsed = new URL(value);
+    } catch {
+      throw new ConfigError(
+        "LIQUIVEST_ALLOWED_ORIGINS must be a comma-separated list of origins",
+      );
+    }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      throw new ConfigError(
+        "LIQUIVEST_ALLOWED_ORIGINS entries must be http(s) origins",
+      );
+    }
+    if (!origins.includes(parsed.origin)) origins.push(parsed.origin);
+  }
+  return origins;
 }
 
 function loadNetwork(
@@ -285,6 +347,7 @@ function loadNetwork(
       config.demo = {
         mnemonic,
         dailyLimitLovelace: parseDailyCap(env),
+        globalDailyLimitLovelace: parseDemoGlobalCap(env),
       };
     }
   }
@@ -302,11 +365,33 @@ export function loadConfig(env: Env = process.env): ServerConfig {
   const port = parsePort(env);
   const host = read(env, "LIQUIVEST_HOST") || DEFAULT_HOST;
   const databasePath = read(env, "LIQUIVEST_DB_PATH") || DEFAULT_DB_PATH;
+  const rateLimit: RateLimitConfig = {
+    getPerMin: parsePositiveInt(
+      env,
+      "LIQUIVEST_RATE_LIMIT_GET_PER_MIN",
+      DEFAULT_RATE_LIMIT_GET_PER_MIN,
+    ),
+    postPerMin: parsePositiveInt(
+      env,
+      "LIQUIVEST_RATE_LIMIT_POST_PER_MIN",
+      DEFAULT_RATE_LIMIT_POST_PER_MIN,
+    ),
+  };
+  const trustProxy = parseTrustProxy(env);
+  const allowedOrigins = parseAllowedOrigins(env);
 
   const resolved: Partial<Record<NetworkName, NetworkConfig>> = {};
   for (const network of networks) {
     resolved[network] = loadNetwork(env, network, order);
   }
 
-  return { port, host, databasePath, networks: resolved };
+  return {
+    port,
+    host,
+    databasePath,
+    networks: resolved,
+    rateLimit,
+    trustProxy,
+    allowedOrigins,
+  };
 }
