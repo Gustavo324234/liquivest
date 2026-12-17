@@ -216,6 +216,64 @@ describe("GET /api/streams/:network", () => {
     }
   });
 
+  it("coalesces two simultaneous requests into one upstream call", async () => {
+    const fetchMock = vi.fn(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      return Response.json([
+        {
+          tx_hash: TX_HASH,
+          tx_index: 0,
+          address: "addr_test1stream",
+          value: "3000000",
+          inline_datum: { bytes: "d87980" },
+        },
+      ]);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const config = makeConfig("koios");
+    const { app, db } = makeApp(config);
+    try {
+      const [first, second] = await Promise.all([
+        app.request("/api/streams/preprod"),
+        app.request("/api/streams/preprod"),
+      ]);
+      expect(first.status).toBe(200);
+      expect(second.status).toBe(200);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("does not cache upstream errors", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(new Response("down", { status: 500 }))
+      .mockResolvedValueOnce(
+        Response.json([
+          {
+            tx_hash: TX_HASH,
+            tx_index: 0,
+            address: "addr_test1stream",
+            value: "3000000",
+            inline_datum: { bytes: "d87980" },
+          },
+        ]),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+    const config = makeConfig("koios");
+    const { app, db } = makeApp(config);
+    try {
+      const failed = await app.request("/api/streams/preprod");
+      expect([502, 503]).toContain(failed.status);
+      const ok = await app.request("/api/streams/preprod");
+      expect(ok.status).toBe(200);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    } finally {
+      db.close();
+    }
+  });
+
   it("returns 404 for an unknown network", async () => {
     const config = makeConfig("koios");
     const { app, db } = makeApp(config);

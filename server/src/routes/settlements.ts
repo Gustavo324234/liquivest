@@ -13,6 +13,7 @@
 import { randomUUID } from "node:crypto";
 
 import type { Context, Hono } from "hono";
+import { cst } from "@meshsdk/core";
 import {
   buildAddressFromCredentials,
   decodeStreamDatum,
@@ -156,6 +157,24 @@ function addressBelongsToCred(address: string, cred: Credential): boolean {
   }
 }
 
+function settlementIdError(
+  body: Record<string, unknown>,
+  id: string,
+): string | null {
+  const value = body.settlementId;
+  if (typeof value !== "string" || !value) return "settlementId is required";
+  if (value !== id) return "settlementId does not match the route id";
+  return null;
+}
+
+function transactionId(cborHex: string): string | null {
+  try {
+    return cst.Transaction.fromCbor(cst.TxCBOR(cborHex)).getId().toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
 function matchesCred(cred: Credential, keyHash: string): boolean {
   return cred.kind === "key" && cred.hash.toLowerCase() === keyHash.toLowerCase();
 }
@@ -172,6 +191,18 @@ function isPartyByStoredAddress(row: SettlementRow, keyHash: string): boolean {
     addressPaymentKeyHash(row.locker_address) === keyHash.toLowerCase() ||
     addressPaymentKeyHash(row.beneficiary_address) === keyHash.toLowerCase()
   );
+}
+
+function isLiquiVestScriptUtxo(utxo: ChainUtxo, netConfig: NetworkConfig): boolean {
+  try {
+    const { payment } = extractAddressCredentials(utxo.output.address);
+    return (
+      payment.kind === "script" &&
+      payment.hash.toLowerCase() === netConfig.scriptHash.toLowerCase()
+    );
+  } catch {
+    return false;
+  }
 }
 
 function hasNetworkAddressPrefix(address: string, network: NetworkName): boolean {
@@ -305,6 +336,10 @@ export function registerSettlementRoutes(
       return chainErrorResponse(c, err);
     }
     if (!streamUtxo) return c.json({ error: "Stream UTxO was not found on chain" }, 404);
+    // VF-17: only real LiquiVest script UTxOs can be settled through this API.
+    if (!isLiquiVestScriptUtxo(streamUtxo, netConfig)) {
+      return c.json({ error: "UTxO is not a LiquiVest stream" }, 400);
+    }
     const decoded = decodeDatumOrError(streamUtxo);
     if (!decoded.ok) return c.json({ error: decoded.error }, 400);
     const datum = decoded.datum;
@@ -360,8 +395,11 @@ export function registerSettlementRoutes(
     const parsed = await readJsonBody(c);
     if (!parsed.ok) return c.json({ error: parsed.error }, parsed.status);
     const body = parsed.body;
+    const id = c.req.param("id");
+    const idError = settlementIdError(body, id);
+    if (idError) return c.json({ error: idError }, 400);
 
-    const row = db.getSettlement(c.req.param("id"));
+    const row = db.getSettlement(id);
     if (!row || row.network !== network) {
       return c.json({ error: "Settlement not found" }, 404);
     }
@@ -397,9 +435,17 @@ export function registerSettlementRoutes(
     try {
       streamUtxo = await resolveStreamUtxo(chain, network, ref);
       if (!streamUtxo) return c.json({ error: "Stream UTxO was not found on chain" }, 404);
+      // VF-17: reject decoy UTxOs before any signer/settlement work.
+      if (!isLiquiVestScriptUtxo(streamUtxo, netConfig)) {
+        return c.json({ error: "UTxO is not a LiquiVest stream" }, 400);
+      }
       settings = await chain.fetchSettings(network);
     } catch (err) {
       return chainErrorResponse(c, err);
+    }
+    // VF-20: the flow must not run while the protocol is paused.
+    if (settings.paused) {
+      return c.json({ error: "Protocol is paused" }, 409);
     }
 
     const decoded = decodeDatumOrError(streamUtxo);
@@ -471,8 +517,11 @@ export function registerSettlementRoutes(
     const parsed = await readJsonBody(c);
     if (!parsed.ok) return c.json({ error: parsed.error }, parsed.status);
     const body = parsed.body;
+    const id = c.req.param("id");
+    const idError = settlementIdError(body, id);
+    if (idError) return c.json({ error: idError }, 400);
 
-    const row = db.getSettlement(c.req.param("id"));
+    const row = db.getSettlement(id);
     if (!row || row.network !== network) {
       return c.json({ error: "Settlement not found" }, 404);
     }
@@ -505,6 +554,16 @@ export function registerSettlementRoutes(
       const parsedCbor = parseHexCbor(body.txCbor);
       if (!parsedCbor.ok) return c.json({ error: parsedCbor.error }, parsedCbor.status);
       txCbor = parsedCbor.hex;
+      // VF-20: the completed transaction must be the offered one. Only the
+      // witnesses may change, which keeps the transaction id.
+      const offeredId = row.tx_cbor ? transactionId(row.tx_cbor) : null;
+      const completedId = transactionId(txCbor);
+      if (!offeredId || !completedId || offeredId !== completedId) {
+        return c.json(
+          { error: "txCbor does not match the offered transaction" },
+          400,
+        );
+      }
     }
 
     const updated = db.transitionSettlement({
@@ -530,8 +589,11 @@ export function registerSettlementRoutes(
     const parsed = await readJsonBody(c);
     if (!parsed.ok) return c.json({ error: parsed.error }, parsed.status);
     const body = parsed.body;
+    const id = c.req.param("id");
+    const idError = settlementIdError(body, id);
+    if (idError) return c.json({ error: idError }, 400);
 
-    const row = db.getSettlement(c.req.param("id"));
+    const row = db.getSettlement(id);
     if (!row || row.network !== network) {
       return c.json({ error: "Settlement not found" }, 404);
     }

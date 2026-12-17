@@ -25,6 +25,8 @@ const BLOCKFROST_PAGE_SIZE = 100;
 const BLOCKFROST_MAX_PAGES = 100;
 const KOIOS_PAGE_SIZE = 1000;
 const KOIOS_MAX_PAGES = 50;
+const STREAMS_CACHE_TTL_MS = 10_000;
+const SETTINGS_CACHE_TTL_MS = 15_000;
 
 export type OutRef = {
   txHash: string;
@@ -204,13 +206,8 @@ async function kupoFetchSettings(
     throw new ChainUnavailableError("Kupo settings returned an unexpected response", 502);
   }
   const unit = `${network.settingsPolicyId}${SETTINGS_TOKEN_NAME}`;
-  for (const match of data as KupoMatch[]) {
-    const utxo = mapKupoMatch(match);
-    if (utxo.output.amount.some((a) => a.unit === unit) && utxo.output.plutusData) {
-      return decodeSettingsUtxo(utxo.output.plutusData, network);
-    }
-  }
-  throw new ChainUnavailableError("Settings UTxO was not found", 502);
+  const candidates = (data as KupoMatch[]).map(mapKupoMatch);
+  return decodeSingleSettings(candidates, unit, network);
 }
 
 // ---------------------------------------------------------------------------
@@ -353,7 +350,7 @@ async function blockfrostFetchSettings(
 ): Promise<ChainSettings> {
   const unit = `${network.settingsPolicyId}${SETTINGS_TOKEN_NAME}`;
   const data = await requestJson(
-    `${indexer.url}/addresses/${network.settingsAddress}/utxos?unit=${unit}&page=1&count=10`,
+    `${indexer.url}/addresses/${network.settingsAddress}/utxos/${unit}?page=1&count=10`,
     { headers: blockfrostHeaders(indexer.apiKey) },
     fetchImpl,
     "Blockfrost settings",
@@ -361,13 +358,11 @@ async function blockfrostFetchSettings(
   if (!Array.isArray(data)) {
     throw new ChainUnavailableError("Blockfrost settings returned an unexpected response", 502);
   }
+  const candidates: ChainUtxo[] = [];
   for (const item of data as BlockfrostUtxo[]) {
-    const utxo = await mapBlockfrostUtxo(indexer, item, fetchImpl);
-    if (utxo.output.plutusData) {
-      return decodeSettingsUtxo(utxo.output.plutusData, network);
-    }
+    candidates.push(await mapBlockfrostUtxo(indexer, item, fetchImpl));
   }
-  throw new ChainUnavailableError("Settings UTxO was not found", 502);
+  return decodeSingleSettings(candidates, unit, network);
 }
 
 // ---------------------------------------------------------------------------
@@ -505,12 +500,8 @@ async function koiosFetchSettings(
     throw new ChainUnavailableError("Koios settings returned an unexpected response", 502);
   }
   const unit = `${network.settingsPolicyId}${SETTINGS_TOKEN_NAME}`;
-  for (const item of (data as KoiosUtxo[]).map(mapKoiosUtxo)) {
-    if (item.output.amount.some((a) => a.unit === unit) && item.output.plutusData) {
-      return decodeSettingsUtxo(item.output.plutusData, network);
-    }
-  }
-  throw new ChainUnavailableError("Settings UTxO was not found", 502);
+  const candidates = (data as KoiosUtxo[]).map(mapKoiosUtxo);
+  return decodeSingleSettings(candidates, unit, network);
 }
 
 // ---------------------------------------------------------------------------
@@ -531,6 +522,62 @@ function decodeSettingsUtxo(datumCbor: string, network: NetworkConfig): ChainSet
       502,
     );
   }
+}
+
+/**
+ * VF-16: exactly one UTxO at the Settings address may carry the Settings NFT
+ * and a datum. Decoy UTxOs without the NFT are ignored.
+ */
+function decodeSingleSettings(
+  candidates: ChainUtxo[],
+  unit: string,
+  network: NetworkConfig,
+): ChainSettings {
+  const matches = candidates.filter(
+    (u) =>
+      u.output.amount.some((a) => a.unit === unit) && !!u.output.plutusData,
+  );
+  if (matches.length === 0) {
+    throw new ChainUnavailableError("Settings UTxO was not found", 502);
+  }
+  if (matches.length > 1) {
+    throw new ChainUnavailableError(
+      "Settings NFT found in more than one UTxO",
+      502,
+    );
+  }
+  return decodeSettingsUtxo(matches[0]!.output.plutusData!, network);
+}
+
+type CacheEntry<T> = { value: T; expiresAt: number };
+
+function cached<T>(
+  cache: Map<NetworkName, CacheEntry<T>>,
+  inflight: Map<NetworkName, Promise<T>>,
+  network: NetworkName,
+  ttlMs: number,
+  load: () => Promise<T>,
+): Promise<T> {
+  const entry = cache.get(network);
+  if (entry && entry.expiresAt > Date.now()) {
+    return Promise.resolve(entry.value);
+  }
+  const pending = inflight.get(network);
+  if (pending) return pending;
+  const promise = load().then(
+    (value) => {
+      cache.set(network, { value, expiresAt: Date.now() + ttlMs });
+      inflight.delete(network);
+      return value;
+    },
+    (err) => {
+      // Errors are never cached; the next request hits the indexer again.
+      inflight.delete(network);
+      throw err;
+    },
+  );
+  inflight.set(network, promise);
+  return promise;
 }
 
 async function tryIndexers<T>(
@@ -566,6 +613,11 @@ export function createChainAdapter(
     return networkConfig;
   }
 
+  const streamsCache = new Map<NetworkName, CacheEntry<ChainUtxo[]>>();
+  const streamsInflight = new Map<NetworkName, Promise<ChainUtxo[]>>();
+  const settingsCache = new Map<NetworkName, CacheEntry<ChainSettings>>();
+  const settingsInflight = new Map<NetworkName, Promise<ChainSettings>>();
+
   return {
     async resolveUtxos(network, refs) {
       if (refs.length === 0) return [];
@@ -582,29 +634,45 @@ export function createChainAdapter(
     },
 
     async fetchStreams(network) {
-      const net = networkConfig(network);
-      return tryIndexers(net, (indexer) => {
-        if (indexer.provider === "kupo") {
-          return kupoFetchStreams(indexer, net, fetchImpl);
-        }
-        if (indexer.provider === "blockfrost") {
-          return blockfrostFetchStreams(indexer, net, fetchImpl);
-        }
-        return koiosFetchStreams(indexer, net, fetchImpl);
-      });
+      return cached(
+        streamsCache,
+        streamsInflight,
+        network,
+        STREAMS_CACHE_TTL_MS,
+        () => {
+          const net = networkConfig(network);
+          return tryIndexers(net, (indexer) => {
+            if (indexer.provider === "kupo") {
+              return kupoFetchStreams(indexer, net, fetchImpl);
+            }
+            if (indexer.provider === "blockfrost") {
+              return blockfrostFetchStreams(indexer, net, fetchImpl);
+            }
+            return koiosFetchStreams(indexer, net, fetchImpl);
+          });
+        },
+      );
     },
 
     async fetchSettings(network) {
-      const net = networkConfig(network);
-      return tryIndexers(net, (indexer) => {
-        if (indexer.provider === "kupo") {
-          return kupoFetchSettings(indexer, net, fetchImpl);
-        }
-        if (indexer.provider === "blockfrost") {
-          return blockfrostFetchSettings(indexer, net, fetchImpl);
-        }
-        return koiosFetchSettings(indexer, net, fetchImpl);
-      });
+      return cached(
+        settingsCache,
+        settingsInflight,
+        network,
+        SETTINGS_CACHE_TTL_MS,
+        () => {
+          const net = networkConfig(network);
+          return tryIndexers(net, (indexer) => {
+            if (indexer.provider === "kupo") {
+              return kupoFetchSettings(indexer, net, fetchImpl);
+            }
+            if (indexer.provider === "blockfrost") {
+              return blockfrostFetchSettings(indexer, net, fetchImpl);
+            }
+            return koiosFetchSettings(indexer, net, fetchImpl);
+          });
+        },
+      );
     },
   };
 }
