@@ -53,6 +53,7 @@ const LOCKER_COLLAT_REF: OutRef = { txHash: "bb".repeat(32), outputIndex: 2 };
 const BENEFICIARY_UTXO_REF: OutRef = { txHash: "cc".repeat(32), outputIndex: 0 };
 const BENEFICIARY_COLLAT_REF: OutRef = { txHash: "cc".repeat(32), outputIndex: 1 };
 const OTHER_SCRIPT_REF: OutRef = { txHash: "dd".repeat(32), outputIndex: 0 };
+const EARLY_KEY_REF: OutRef = { txHash: "00".repeat(32), outputIndex: 0 };
 
 const OWN_REF_CBOR = serializeData(
   mOutputReference(STREAM_REF.txHash, STREAM_REF.outputIndex),
@@ -113,7 +114,12 @@ function buildRawTxCbor(spec: {
   withdrawals?: Array<{ stakeAddress: string; quantity: bigint }>;
   mint?: Map<string, bigint>;
   votingProcedures?: unknown[];
-  redeemers?: Array<{ purpose: string; index: number; settleAmount: bigint }>;
+  redeemers?: Array<{
+    purpose: string;
+    index: number;
+    settleAmount: bigint;
+    constr?: number;
+  }>;
   defaultRedeemerAmount?: bigint;
 }): string {
   const bodyCore: Record<string, unknown> = {
@@ -157,7 +163,11 @@ function buildRawTxCbor(spec: {
       purpose: r.purpose,
       index: BigInt(r.index),
       data: cst.PlutusData.fromCbor(
-        cst.HexBlob(serializeData(mConStr(r.purpose === "spend" ? 9 : 8, [r.settleAmount]))),
+        cst.HexBlob(
+          serializeData(
+            mConStr(r.constr ?? (r.purpose === "spend" ? 9 : 8), [r.settleAmount]),
+          ),
+        ),
       ).toCore(),
       executionUnits: { memory: 1n, steps: 1n },
     }));
@@ -228,6 +238,13 @@ describe("verifySettlementTx (LV-11)", () => {
       amount: [{ unit: "lovelace", quantity: "10000000" }],
     },
   };
+  const earlyKeyUtxo: ResolvedUtxo = {
+    input: EARLY_KEY_REF,
+    output: {
+      address: FEE_ADDR,
+      amount: [{ unit: "lovelace", quantity: "2000000" }],
+    },
+  };
 
   const resolveAll = makeResolver([
     adaStream,
@@ -236,6 +253,7 @@ describe("verifySettlementTx (LV-11)", () => {
     beneficiaryUtxo,
     beneficiaryCollatUtxo,
     otherScriptUtxo,
+    earlyKeyUtxo,
   ]);
 
   const honestAdaOutputs = (): TxOutputSpec[] => [
@@ -809,14 +827,18 @@ describe("verifySettlementTx (LV-11)", () => {
 
   it("VF-12: rejects a withdrawal Constr-9 redeemer masquerading as the stream redeemer", async () => {
     const rewardAddr = serializeRewardAddress(OTHER_SCRIPT_HASH, true, 0);
+    // Sorted inputs are [EARLY_KEY_REF, STREAM_REF, LOCKER_FEE_REF], so the
+    // stream spend redeemer index is 1. The withdrawal redeemer at index 1
+    // carries Constr 9 with the correct amount; only the purpose filter can
+    // tell it apart from the stream spend redeemer (index 0 has Constr 8).
     const txCbor = buildRawTxCbor({
-      inputs: [STREAM_REF, LOCKER_FEE_REF],
+      inputs: [STREAM_REF, LOCKER_FEE_REF, EARLY_KEY_REF],
       collaterals: [LOCKER_COLLAT_REF],
       outputs: honestAdaOutputs(),
       withdrawals: [{ stakeAddress: rewardAddr, quantity: 0n }],
       redeemers: [
-        { purpose: "withdrawal", index: 0, settleAmount: ADA_SETTLE },
-        { purpose: "spend", index: 0, settleAmount: ADA_SETTLE - 1n },
+        { purpose: "withdrawal", index: 1, settleAmount: ADA_SETTLE, constr: 9 },
+        { purpose: "spend", index: 0, settleAmount: ADA_SETTLE, constr: 8 },
       ],
     });
 
