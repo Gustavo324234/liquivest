@@ -14,11 +14,13 @@ import { authenticateSignedRequest } from "../auth/cip8.js";
 import type { OutRef } from "../chain.js";
 import type { ServerConfig } from "../config.js";
 import type { LiquiVestDb } from "../db.js";
-import type { DemoService } from "../demo.js";
+import { DemoValidationError, type DemoService } from "../demo.js";
 
 const LOCK_TTL_MS = 120_000;
 const MAX_DEMO_BODY_BYTES = 64 * 1024;
-const DEMO_FUND_ESTIMATE_LOVELACE = 25_000_000;
+/** VF-19: fixed daily-cap charges per demo action. */
+const DEMO_FUND_CHARGE_LOVELACE = 25_000_000;
+const DEMO_STREAM_CHARGE_LOVELACE = 12_000_000;
 
 type DemoAction = "fund" | "stream" | "settle";
 
@@ -150,23 +152,60 @@ export function registerDemoRoutes(
     }
 
     try {
+      const date = new Date(nowMs).toISOString().slice(0, 10);
+      const addressKey = `daily:${date}:${address}`;
+      const globalKey = `daily:${date}:global`;
+      const addressUsed = Number(db.getDemoState("preprod", addressKey) ?? "0");
+      const globalUsed = Number(db.getDemoState("preprod", globalKey) ?? "0");
+
       if (demoAction === "fund") {
-        const dateKey = `daily:${new Date(nowMs).toISOString().slice(0, 10)}:${address}`;
-        const used = Number(db.getDemoState("preprod", dateKey) ?? "0");
-        if (used + DEMO_FUND_ESTIMATE_LOVELACE > demo.dailyLimitLovelace) {
+        if (addressUsed + DEMO_FUND_CHARGE_LOVELACE > demo.dailyLimitLovelace) {
           return c.json({ error: "Daily faucet cap reached for this wallet" }, 429);
         }
+        if (globalUsed + DEMO_FUND_CHARGE_LOVELACE > demo.globalDailyLimitLovelace) {
+          return c.json({ error: "Daily demo cap reached" }, 429);
+        }
         const result = await service.fund({ network: "preprod", address });
-        const spent = result.fundedLovelace + result.collateralLovelace;
-        db.setDemoState("preprod", dateKey, String(used + spent), Date.now());
+        const now = Date.now();
+        db.setDemoState(
+          "preprod",
+          addressKey,
+          String(addressUsed + DEMO_FUND_CHARGE_LOVELACE),
+          now,
+        );
+        db.setDemoState(
+          "preprod",
+          globalKey,
+          String(globalUsed + DEMO_FUND_CHARGE_LOVELACE),
+          now,
+        );
         return c.json(result);
       }
 
       if (demoAction === "stream") {
+        if (addressUsed + DEMO_STREAM_CHARGE_LOVELACE > demo.dailyLimitLovelace) {
+          return c.json({ error: "Daily stream cap reached for this wallet" }, 429);
+        }
+        if (globalUsed + DEMO_STREAM_CHARGE_LOVELACE > demo.globalDailyLimitLovelace) {
+          return c.json({ error: "Daily demo cap reached" }, 429);
+        }
         const result = await service.stream({
           network: "preprod",
           beneficiaryAddress: address,
         });
+        const now = Date.now();
+        db.setDemoState(
+          "preprod",
+          addressKey,
+          String(addressUsed + DEMO_STREAM_CHARGE_LOVELACE),
+          now,
+        );
+        db.setDemoState(
+          "preprod",
+          globalKey,
+          String(globalUsed + DEMO_STREAM_CHARGE_LOVELACE),
+          now,
+        );
         return c.json(result);
       }
 
@@ -198,6 +237,9 @@ export function registerDemoRoutes(
       });
       return c.json(result);
     } catch (err) {
+      if (err instanceof DemoValidationError) {
+        return c.json({ error: err.message }, 400);
+      }
       return c.json(
         { error: err instanceof Error ? err.message : "Demo action failed" },
         502,

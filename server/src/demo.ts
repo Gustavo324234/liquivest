@@ -17,7 +17,11 @@ import {
   resolveScriptHash,
   stringToHex,
 } from "@meshsdk/core";
-import { LiquiVestContract } from "liquivest-off-chain";
+import {
+  extractAddressCredentials,
+  LiquiVestContract,
+  type StreamDatum,
+} from "liquivest-off-chain";
 import { createWalletFromEnv } from "liquivest-off-chain/node";
 
 import type { OutRef } from "./chain.js";
@@ -66,6 +70,54 @@ export interface DemoService {
   }): Promise<DemoSettleResult>;
 }
 
+/** VF-19: request/settlement validation failure, mapped to HTTP 400. */
+export class DemoValidationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "DemoValidationError";
+  }
+}
+
+/**
+ * VF-19: a demo settlement is only allowed on a stream locked at the
+ * LiquiVest script whose locker is the demo wallet and whose beneficiary is
+ * the requesting address.
+ */
+export function validateDemoSettleTarget(params: {
+  datum: StreamDatum;
+  streamAddress: string;
+  demoAddress: string;
+  beneficiaryAddress: string;
+  scriptHash: string;
+}): void {
+  const { payment: scriptPayment } = extractAddressCredentials(
+    params.streamAddress,
+  );
+  if (
+    scriptPayment.kind !== "script" ||
+    scriptPayment.hash.toLowerCase() !== params.scriptHash.toLowerCase()
+  ) {
+    throw new DemoValidationError("UTxO is not a LiquiVest stream");
+  }
+  const lockerCred = extractAddressCredentials(params.demoAddress).payment;
+  const locker = params.datum.schedule.locker;
+  if (
+    locker.kind !== lockerCred.kind ||
+    locker.hash.toLowerCase() !== lockerCred.hash.toLowerCase()
+  ) {
+    throw new DemoValidationError("Stream locker is not the demo wallet");
+  }
+  const beneficiaryCred = extractAddressCredentials(params.beneficiaryAddress)
+    .payment;
+  const beneficiary = params.datum.schedule.beneficiary;
+  if (
+    beneficiary.kind !== beneficiaryCred.kind ||
+    beneficiary.hash.toLowerCase() !== beneficiaryCred.hash.toLowerCase()
+  ) {
+    throw new DemoValidationError("Beneficiary does not match the stream");
+  }
+}
+
 type DemoContext = Awaited<ReturnType<typeof initContext>>;
 
 async function initContext(config: ServerConfig) {
@@ -108,7 +160,7 @@ async function initContext(config: ServerConfig) {
       address: net.settingsAddress,
     },
   });
-  return { wallet, provider, contract };
+  return { wallet, provider, contract, net };
 }
 
 /**
@@ -202,8 +254,7 @@ export function createDemoService(config: ServerConfig): DemoService {
     },
 
     async settle({ streamRef, beneficiaryAddress, settleAmount }) {
-      const { wallet, provider, contract } = await getContext();
-      void beneficiaryAddress;
+      const { wallet, provider, contract, net } = await getContext();
       const utxos = await provider.fetchUTxOs(
         streamRef.txHash,
         streamRef.outputIndex,
@@ -217,6 +268,15 @@ export function createDemoService(config: ServerConfig): DemoService {
         throw new Error("Demo stream UTxO was not found on chain");
       }
       const decoded = contract.decodeStreamUtxo(streamUtxo);
+      // VF-19: only settle demo-owned LiquiVest streams for the requesting beneficiary.
+      const lockerAddress = await wallet.getChangeAddress();
+      validateDemoSettleTarget({
+        datum: decoded.datum,
+        streamAddress: streamUtxo.output.address,
+        demoAddress: lockerAddress,
+        beneficiaryAddress,
+        scriptHash: net.scriptHash,
+      });
       const asset = decoded.datum.schedule.vesting[0];
       const isAda =
         !asset ||
@@ -241,7 +301,6 @@ export function createDemoService(config: ServerConfig): DemoService {
       if (amount <= 0n || amount > locked) {
         throw new Error("settleAmount is out of range for this stream");
       }
-      const lockerAddress = await wallet.getChangeAddress();
       const built = await contract.mutualEarlySettle({
         streamUtxo,
         settleAmount: amount,
