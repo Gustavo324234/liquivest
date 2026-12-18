@@ -204,6 +204,67 @@ pub fn expect_fee_split_payouts(
   }
 }
 
+/// Sums the quantity of `(policy, name)` paid to any output whose payment
+/// credential is `cred`, tagged with `InlineDatum(own_ref)` and carrying no
+/// reference script. The stake credential is intentionally not constrained: the
+/// stream datum does not record the locker's stake credential.
+pub fn paid_to_credential(
+  outputs: List<Output>,
+  cred: Credential,
+  policy: PolicyId,
+  name: AssetName,
+  own_ref: OutputReference,
+) -> Int {
+  let own_ref_data: Data = own_ref
+  let expected_datum = InlineDatum(own_ref_data)
+  list.foldl(
+    outputs,
+    0,
+    fn(o, acc) {
+      if o.address.payment_credential == cred && o.datum == expected_datum && o.reference_script == None {
+        acc + assets.quantity_of(o.value, policy, name)
+      } else {
+        acc
+      }
+    },
+  )
+}
+
+/// Requires `MutualEarlySettle` to return the unclaimed remainder
+/// (`locked_qty - settle_amount`, in the stream asset) to the locker, so the
+/// locker's savings are enforced on-chain instead of only by off-chain
+/// verification. When the fee collector shares the locker's payment credential,
+/// the protocol fee output is not counted as locker savings.
+pub fn expect_locker_savings(
+  outputs: List<Output>,
+  own_ref: OutputReference,
+  locker: Credential,
+  fee_collector: Address,
+  policy: PolicyId,
+  name: AssetName,
+  settle_amount: Int,
+  locked_qty: Int,
+  buyout_fee_bps: Int,
+) {
+  let savings = locked_qty - settle_amount
+  if savings > 0 {
+    let (fee, _) = compute_fee_split(
+      settle_amount,
+      is_ada_asset(policy, name),
+      buyout_fee_bps,
+    )
+    let overlap = if fee_collector.payment_credential == locker {
+      fee
+    } else {
+      0
+    }
+    expect
+      paid_to_credential(outputs, locker, policy, name, own_ref) - overlap >= savings
+  } else {
+    Void
+  }
+}
+
 /// Ensures `own_ref` is the sole input from this script's payment credential.
 pub fn expect_single_script_input(
   tx: Transaction,

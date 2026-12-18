@@ -12,9 +12,10 @@ use liquivest/fixtures.{
   buyer_stake_hash, dao_multisig_hash, default_params, end_ms,
   fee_collector_hash, finite_interval, locker_pkh, lower_only_interval,
   mk_payout_output, mk_ref, mk_settings_ref_input, mk_stream_datum,
-  mk_stream_input, mk_stream_output, script_hash, settings_policy_id,
-  settings_token_name, start_ms, stream_address, treasury_stake_hash,
-  usdm_asset_name, usdm_policy_id, usdm_schedule, vkey_address, with_withdrawal,
+  mk_stream_input, mk_stream_output, script_address, script_hash,
+  settings_policy_id, settings_token_name, start_ms, stream_address,
+  treasury_stake_hash, usdm_asset_name, usdm_policy_id, usdm_schedule,
+  vkey_address, with_withdrawal,
 }
 use liquivest/types.{
   BuyoutStream, BuyoutTerms, CancelBuyout, ListForBuyout, MutualEarlySettle,
@@ -781,12 +782,18 @@ test c25_mutual_early_settle_ada() {
   )
   let in_utxo = mk_stream_input(ref, addr, from_lovelace(100_000_000), datum)
   // settle_amount = 80_000_000 -> raw_fee = 240_000 -> floor 1_500_000, seller_net = 78_500_000.
+  // Savings = 100_000_000 - 80_000_000 = 20_000_000 must reach the locker.
   let pay_ben = mk_payout_output(ben_addr, from_lovelace(78_500_000), ref)
   let pay_fee = mk_payout_output(col_addr, from_lovelace(1_500_000), ref)
+  let pay_locker = mk_payout_output(
+    vkey_address(locker_pkh, None),
+    from_lovelace(20_000_000),
+    ref,
+  )
   let tx = Transaction {
     ..base_tx(
       [in_utxo],
-      [pay_ben, pay_fee],
+      [pay_ben, pay_fee, pay_locker],
       finite_interval(start_ms, end_ms),
       [locker_pkh, ben_pkh],
     ),
@@ -820,10 +827,16 @@ test c26_mutual_early_settle_usdm() {
     from_lovelace(1_500_000) |> add(usdm_policy_id, usdm_asset_name, 26),
     ref,
   )
+  // Savings = 10_000 - 8_500 = 1_500 USDM must reach the locker.
+  let pay_locker = mk_payout_output(
+    vkey_address(locker_pkh, None),
+    from_lovelace(1_500_000) |> add(usdm_policy_id, usdm_asset_name, 1_500),
+    ref,
+  )
   let tx = Transaction {
     ..base_tx(
       [in_utxo],
-      [pay_ben, pay_fee],
+      [pay_ben, pay_fee, pay_locker],
       finite_interval(start_ms, end_ms),
       [locker_pkh, ben_pkh],
     ),
@@ -848,10 +861,15 @@ test c27_mutual_early_settle_multisig_locker() {
   let in_utxo = mk_stream_input(ref, addr, from_lovelace(100_000_000), datum)
   let pay_ben = mk_payout_output(ben_addr, from_lovelace(78_500_000), ref)
   let pay_fee = mk_payout_output(col_addr, from_lovelace(1_500_000), ref)
+  let pay_locker = mk_payout_output(
+    script_address(dao_multisig_hash, None),
+    from_lovelace(20_000_000),
+    ref,
+  )
   let tx = Transaction {
     ..base_tx(
       [in_utxo],
-      [pay_ben, pay_fee],
+      [pay_ben, pay_fee, pay_locker],
       finite_interval(start_ms, end_ms),
       [ben_pkh],
     ),
@@ -878,6 +896,11 @@ test c28_mutual_early_settle_self_collector_coalesced() {
   )
   let in_utxo = mk_stream_input(ref, addr, from_lovelace(100_000_000), datum)
   let pay_both = mk_payout_output(ben_addr, from_lovelace(80_000_000), ref)
+  let pay_locker = mk_payout_output(
+    vkey_address(locker_pkh, None),
+    from_lovelace(20_000_000),
+    ref,
+  )
   let self_col_params = LiquiVestParams {
     ..default_params(False),
     fee_collector: ben_addr,
@@ -885,7 +908,7 @@ test c28_mutual_early_settle_self_collector_coalesced() {
   let tx = Transaction {
     ..base_tx(
       [in_utxo],
-      [pay_both],
+      [pay_both, pay_locker],
       finite_interval(start_ms, end_ms),
       [locker_pkh, ben_pkh],
     ),
@@ -913,10 +936,15 @@ test r29_mutual_early_settle_missing_beneficiary_sig_fails() fail {
   let in_utxo = mk_stream_input(ref, addr, from_lovelace(100_000_000), datum)
   let pay_ben = mk_payout_output(ben_addr, from_lovelace(78_500_000), ref)
   let pay_fee = mk_payout_output(col_addr, from_lovelace(1_500_000), ref)
+  let pay_locker = mk_payout_output(
+    vkey_address(locker_pkh, None),
+    from_lovelace(20_000_000),
+    ref,
+  )
   let tx = Transaction {
     ..base_tx(
       [in_utxo],
-      [pay_ben, pay_fee],
+      [pay_ben, pay_fee, pay_locker],
       finite_interval(start_ms, end_ms),
       [locker_pkh],
     ),
@@ -943,10 +971,15 @@ test r30_mutual_early_settle_usdm_ada_bypass_fails() fail {
   // Attacker tries to pay ADA instead of USDM.
   let pay_ben = mk_payout_output(ben_addr, from_lovelace(3_500_000), ref)
   let pay_fee = mk_payout_output(col_addr, from_lovelace(1_500_000), ref)
+  let pay_locker = mk_payout_output(
+    vkey_address(locker_pkh, None),
+    from_lovelace(1_500_000) |> add(usdm_policy_id, usdm_asset_name, 1_500),
+    ref,
+  )
   let tx = Transaction {
     ..base_tx(
       [in_utxo],
-      [pay_ben, pay_fee],
+      [pay_ben, pay_fee, pay_locker],
       finite_interval(start_ms, end_ms),
       [locker_pkh, ben_pkh],
     ),
@@ -976,10 +1009,15 @@ test r32_mutual_early_settle_double_script_input_fails() fail {
   let in1 = mk_stream_input(ref1, addr, from_lovelace(100_000_000), datum)
   let pay_ben = mk_payout_output(ben_addr, from_lovelace(78_500_000), ref0)
   let pay_fee = mk_payout_output(col_addr, from_lovelace(1_500_000), ref0)
+  let pay_locker = mk_payout_output(
+    vkey_address(locker_pkh, None),
+    from_lovelace(20_000_000),
+    ref0,
+  )
   let tx = Transaction {
     ..base_tx(
       [in0, in1],
-      [pay_ben, pay_fee],
+      [pay_ben, pay_fee, pay_locker],
       finite_interval(start_ms, end_ms),
       [locker_pkh, ben_pkh],
     ),
@@ -1014,10 +1052,15 @@ test r33_mutual_early_settle_usdm_short_by_one_fee_fails() fail {
     from_lovelace(1_500_000) |> add(usdm_policy_id, usdm_asset_name, 25),
     ref,
   )
+  let pay_locker = mk_payout_output(
+    vkey_address(locker_pkh, None),
+    from_lovelace(1_500_000) |> add(usdm_policy_id, usdm_asset_name, 1_500),
+    ref,
+  )
   let tx = Transaction {
     ..base_tx(
       [in_utxo],
-      [pay_ben, pay_fee],
+      [pay_ben, pay_fee, pay_locker],
       finite_interval(start_ms, end_ms),
       [locker_pkh, ben_pkh],
     ),
@@ -1304,4 +1347,298 @@ test r37_payout_with_spam_token_griefing_fails() fail {
     ref,
     tx,
   )
+}
+
+// ------------------------------------------------------------------ MutualEarlySettle: locker savings (VF-26)
+
+fn settle_ada_datum() -> StreamDatum {
+  mk_stream_datum(
+    ada_schedule(
+      VerificationKey(ben_pkh),
+      VerificationKey(locker_pkh),
+      100_000_000,
+    ),
+    None,
+    False,
+    None,
+  )
+}
+
+fn settle_ada_tx(
+  datum: StreamDatum,
+  ref: OutputReference,
+  outputs: List<Output>,
+  params: LiquiVestParams,
+) -> Transaction {
+  let in_utxo = mk_stream_input(
+    ref,
+    stream_address(treasury_stake_hash),
+    from_lovelace(100_000_000),
+    datum,
+  )
+  Transaction {
+    ..base_tx(
+      [in_utxo],
+      outputs,
+      finite_interval(start_ms, end_ms),
+      [locker_pkh, ben_pkh],
+    ),
+    reference_inputs: [mk_settings_ref_input(params)],
+  }
+}
+
+// C29: Settling for the full locked amount leaves no savings, so no locker output is required.
+test c29_mutual_early_settle_zero_savings_needs_no_locker_output() {
+  let ref = mk_ref(0)
+  let datum = settle_ada_datum()
+  // raw_fee = 300_000 -> floor 1_500_000, seller_net = 98_500_000.
+  let outputs = [
+    mk_payout_output(
+      vkey_address(ben_pkh, None),
+      from_lovelace(98_500_000),
+      ref,
+    ),
+    mk_payout_output(
+      vkey_address(fee_collector_hash, None),
+      from_lovelace(1_500_000),
+      ref,
+    ),
+  ]
+  let tx = settle_ada_tx(datum, ref, outputs, default_params(False))
+  run_spend(datum, MutualEarlySettle { settle_amount: 100_000_000 }, ref, tx)
+}
+
+// C30: Locker savings may be split across several tagged outputs to the locker credential.
+test c30_mutual_early_settle_savings_split_across_outputs() {
+  let ref = mk_ref(0)
+  let datum = settle_ada_datum()
+  let locker_addr = vkey_address(locker_pkh, None)
+  let outputs = [
+    mk_payout_output(
+      vkey_address(ben_pkh, None),
+      from_lovelace(78_500_000),
+      ref,
+    ),
+    mk_payout_output(
+      vkey_address(fee_collector_hash, None),
+      from_lovelace(1_500_000),
+      ref,
+    ),
+    mk_payout_output(locker_addr, from_lovelace(12_000_000), ref),
+    mk_payout_output(locker_addr, from_lovelace(8_000_000), ref),
+  ]
+  let tx = settle_ada_tx(datum, ref, outputs, default_params(False))
+  run_spend(datum, MutualEarlySettle { settle_amount: 80_000_000 }, ref, tx)
+}
+
+// C31: Locker is also the fee collector: one merged output holding fee + savings is accepted.
+test c31_mutual_early_settle_locker_is_collector_merged_output() {
+  let ref = mk_ref(0)
+  let datum = settle_ada_datum()
+  let locker_addr = vkey_address(locker_pkh, None)
+  let params = LiquiVestParams {
+    ..default_params(False),
+    fee_collector: locker_addr,
+  }
+  // fee 1_500_000 + savings 20_000_000.
+  let outputs = [
+    mk_payout_output(
+      vkey_address(ben_pkh, None),
+      from_lovelace(78_500_000),
+      ref,
+    ),
+    mk_payout_output(locker_addr, from_lovelace(21_500_000), ref),
+  ]
+  let tx = settle_ada_tx(datum, ref, outputs, params)
+  run_spend(datum, MutualEarlySettle { settle_amount: 80_000_000 }, ref, tx)
+}
+
+// R38: MutualEarlySettle without any locker savings output fails.
+test r38_mutual_early_settle_missing_locker_savings_fails() fail {
+  let ref = mk_ref(0)
+  let datum = settle_ada_datum()
+  let outputs = [
+    mk_payout_output(
+      vkey_address(ben_pkh, None),
+      from_lovelace(78_500_000),
+      ref,
+    ),
+    mk_payout_output(
+      vkey_address(fee_collector_hash, None),
+      from_lovelace(1_500_000),
+      ref,
+    ),
+  ]
+  let tx = settle_ada_tx(datum, ref, outputs, default_params(False))
+  run_spend(datum, MutualEarlySettle { settle_amount: 80_000_000 }, ref, tx)
+}
+
+// R39: MutualEarlySettle with locker savings short by one lovelace fails.
+test r39_mutual_early_settle_locker_savings_short_by_one_fails() fail {
+  let ref = mk_ref(0)
+  let datum = settle_ada_datum()
+  let outputs = [
+    mk_payout_output(
+      vkey_address(ben_pkh, None),
+      from_lovelace(78_500_000),
+      ref,
+    ),
+    mk_payout_output(
+      vkey_address(fee_collector_hash, None),
+      from_lovelace(1_500_000),
+      ref,
+    ),
+    mk_payout_output(
+      vkey_address(locker_pkh, None),
+      from_lovelace(19_999_999),
+      ref,
+    ),
+  ]
+  let tx = settle_ada_tx(datum, ref, outputs, default_params(False))
+  run_spend(datum, MutualEarlySettle { settle_amount: 80_000_000 }, ref, tx)
+}
+
+// R40: MutualEarlySettle with savings sent to a credential that is not the locker fails.
+test r40_mutual_early_settle_savings_to_other_credential_fails() fail {
+  let ref = mk_ref(0)
+  let datum = settle_ada_datum()
+  let outputs = [
+    mk_payout_output(
+      vkey_address(ben_pkh, None),
+      from_lovelace(78_500_000),
+      ref,
+    ),
+    mk_payout_output(
+      vkey_address(fee_collector_hash, None),
+      from_lovelace(1_500_000),
+      ref,
+    ),
+    mk_payout_output(
+      vkey_address(buyer_pkh, None),
+      from_lovelace(20_000_000),
+      ref,
+    ),
+  ]
+  let tx = settle_ada_tx(datum, ref, outputs, default_params(False))
+  run_spend(datum, MutualEarlySettle { settle_amount: 80_000_000 }, ref, tx)
+}
+
+// R41: MutualEarlySettle with a locker output tagged for a different stream ref fails.
+test r41_mutual_early_settle_locker_output_wrong_tag_fails() fail {
+  let ref = mk_ref(0)
+  let datum = settle_ada_datum()
+  let outputs = [
+    mk_payout_output(
+      vkey_address(ben_pkh, None),
+      from_lovelace(78_500_000),
+      ref,
+    ),
+    mk_payout_output(
+      vkey_address(fee_collector_hash, None),
+      from_lovelace(1_500_000),
+      ref,
+    ),
+    mk_payout_output(
+      vkey_address(locker_pkh, None),
+      from_lovelace(20_000_000),
+      mk_ref(7),
+    ),
+  ]
+  let tx = settle_ada_tx(datum, ref, outputs, default_params(False))
+  run_spend(datum, MutualEarlySettle { settle_amount: 80_000_000 }, ref, tx)
+}
+
+// R42: MutualEarlySettle with a reference script attached to the locker output fails.
+test r42_mutual_early_settle_locker_output_reference_script_fails() fail {
+  let ref = mk_ref(0)
+  let datum = settle_ada_datum()
+  let outputs = [
+    mk_payout_output(
+      vkey_address(ben_pkh, None),
+      from_lovelace(78_500_000),
+      ref,
+    ),
+    mk_payout_output(
+      vkey_address(fee_collector_hash, None),
+      from_lovelace(1_500_000),
+      ref,
+    ),
+    Output {
+      ..mk_payout_output(
+        vkey_address(locker_pkh, None),
+        from_lovelace(20_000_000),
+        ref,
+      ),
+      reference_script: Some(script_hash),
+    },
+  ]
+  let tx = settle_ada_tx(datum, ref, outputs, default_params(False))
+  run_spend(datum, MutualEarlySettle { settle_amount: 80_000_000 }, ref, tx)
+}
+
+// R43: When the locker is also the fee collector, the fee output alone is not counted as savings.
+test r43_mutual_early_settle_fee_output_not_counted_as_savings_fails() fail {
+  let ref = mk_ref(0)
+  let datum = settle_ada_datum()
+  let locker_addr = vkey_address(locker_pkh, None)
+  let params = LiquiVestParams {
+    ..default_params(False),
+    fee_collector: locker_addr,
+  }
+  let outputs = [
+    mk_payout_output(
+      vkey_address(ben_pkh, None),
+      from_lovelace(78_500_000),
+      ref,
+    ),
+    mk_payout_output(locker_addr, from_lovelace(1_500_000), ref),
+  ]
+  let tx = settle_ada_tx(datum, ref, outputs, params)
+  run_spend(datum, MutualEarlySettle { settle_amount: 80_000_000 }, ref, tx)
+}
+
+// R44: On a USDM stream, savings paid in ADA instead of USDM fail.
+test r44_mutual_early_settle_usdm_savings_paid_in_ada_fails() fail {
+  let ref = mk_ref(0)
+  let datum = mk_stream_datum(
+    usdm_schedule(VerificationKey(ben_pkh), VerificationKey(locker_pkh), 10_000),
+    None,
+    False,
+    None,
+  )
+  let in_val = from_lovelace(2_000_000)
+    |> add(usdm_policy_id, usdm_asset_name, 10_000)
+  let in_utxo = mk_stream_input(
+    ref,
+    stream_address(treasury_stake_hash),
+    in_val,
+    datum,
+  )
+  let outputs = [
+    mk_payout_output(
+      vkey_address(ben_pkh, None),
+      from_lovelace(1_500_000) |> add(usdm_policy_id, usdm_asset_name, 8_474),
+      ref,
+    ),
+    mk_payout_output(
+      vkey_address(fee_collector_hash, None),
+      from_lovelace(1_500_000) |> add(usdm_policy_id, usdm_asset_name, 26),
+      ref,
+    ),
+    mk_payout_output(
+      vkey_address(locker_pkh, None),
+      from_lovelace(5_000_000),
+      ref,
+    ),
+  ]
+  let tx = Transaction {
+    ..base_tx(
+      [in_utxo],
+      outputs,
+      finite_interval(start_ms, end_ms),
+      [locker_pkh, ben_pkh],
+    ),
+    reference_inputs: [mk_settings_ref_input(default_params(False))],
+  }
+  run_spend(datum, MutualEarlySettle { settle_amount: 8_500 }, ref, tx)
 }

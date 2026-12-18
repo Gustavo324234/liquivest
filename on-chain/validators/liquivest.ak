@@ -6,10 +6,11 @@ use contracts_library/authorization
 use contracts_library/vesting/linear.{vested_quantity}
 use contracts_library/vesting/types.{VestedAsset, VestingDatum}
 use liquivest/rules.{
-  beneficiary_address, expect_fee_split_payouts, expect_single_continuation,
-  expect_single_script_input, expect_single_vesting_asset,
-  expect_unvested_solvency, is_clean_single_asset_value, owed_at_upper_bound,
-  paid_to_address, validate_ask_terms,
+  beneficiary_address, expect_fee_split_payouts, expect_locker_savings,
+  expect_single_continuation, expect_single_script_input,
+  expect_single_vesting_asset, expect_unvested_solvency,
+  is_clean_single_asset_value, owed_at_upper_bound, paid_to_address,
+  validate_ask_terms,
 }
 use liquivest/types.{
   BuyoutStream, Cancel, CancelBuyout, Claim, ConfirmStream, ListForBuyout,
@@ -512,6 +513,17 @@ validator stream(settings_policy: PolicyId, settings_token_name: AssetName) {
           asset.policy,
           asset.name,
           settle_amount,
+          params.buyout_fee_bps,
+        )
+        expect_locker_savings(
+          tx.outputs,
+          own_ref,
+          datum.schedule.locker,
+          params.fee_collector,
+          asset.policy,
+          asset.name,
+          settle_amount,
+          locked_qty,
           params.buyout_fee_bps,
         )
         True

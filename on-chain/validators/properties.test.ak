@@ -247,6 +247,7 @@ fn build_settle_tx(
   c: SettleCase,
   ben_delta: Int,
   fee_delta: Int,
+  savings_delta: Int,
 ) -> (StreamDatum, StreamRedeemer, OutputReference, Transaction) {
   let ref = mk_ref(0)
   let addr = stream_address(treasury_stake_hash)
@@ -294,13 +295,26 @@ fn build_settle_tx(
     )
   }
   let in_utxo = mk_stream_input(ref, addr, in_val, datum)
+  // total = settle_amount + 10_000_000, so the locker savings are 10_000_000 units.
+  let savings_val = if c.is_ada {
+    from_lovelace(10_000_000 + savings_delta)
+  } else {
+    from_lovelace(1_500_000)
+      |> add(usdm_policy_id, usdm_asset_name, 10_000_000 + savings_delta)
+  }
+  let locker_out = mk_payout_output(
+    vkey_address(locker_pkh, None),
+    savings_val,
+    ref,
+  )
   let outputs = if fee > 0 {
     [
+      locker_out,
       mk_payout_output(ben_addr, pay_ben_val, ref),
       mk_payout_output(col_addr, pay_fee_val, ref),
     ]
   } else {
-    [mk_payout_output(ben_addr, pay_ben_val, ref)]
+    [locker_out, mk_payout_output(ben_addr, pay_ben_val, ref)]
   }
   let params = LiquiVestParams {
     ..default_params(False),
@@ -320,7 +334,7 @@ fn build_settle_tx(
 
 // P9 (accept): Properly balanced MutualEarlySettle succeeds for all ADA and USDM cases.
 test p9_mutual_early_settle_balanced_accepted(c via settle_case()) {
-  let (datum, redeemer, ref, tx) = build_settle_tx(c, 0, 0)
+  let (datum, redeemer, ref, tx) = build_settle_tx(c, 0, 0, 0)
   run_spend(datum, redeemer, ref, tx)
 }
 
@@ -332,7 +346,15 @@ test p9_mutual_early_settle_short_by_one_rejected(c via settle_case()) fail {
   } else {
     (-1, 0)
   }
-  let (datum, redeemer, ref, tx) = build_settle_tx(c, ben_delta, fee_delta)
+  let (datum, redeemer, ref, tx) = build_settle_tx(c, ben_delta, fee_delta, 0)
+  run_spend(datum, redeemer, ref, tx)
+}
+
+// P11 (reject): Paying the locker one unit less than the unclaimed remainder always fails.
+test p11_mutual_early_settle_locker_savings_short_by_one_rejected(
+  c via settle_case(),
+) fail {
+  let (datum, redeemer, ref, tx) = build_settle_tx(c, 0, 0, -1)
   run_spend(datum, redeemer, ref, tx)
 }
 
