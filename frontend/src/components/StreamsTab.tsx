@@ -19,6 +19,7 @@ import {
   streamRefKey,
   type SettlementRow,
 } from "../settlements.ts";
+import { assertNoOwnInputs } from "../settlement-guards.ts";
 import type { Lang } from "../i18n.tsx";
 import {
   calcImpliedYield,
@@ -117,7 +118,7 @@ export function StreamsTab({
         lockerAddress: address,
       });
       upsertSettlement(row);
-      onStatus?.(tr("Settlement request created (server-verified). Counterparty can now build/sign the offer.", "Solicitud de liquidaci?n creada (verificada por servidor). La contraparte ya puede construir/firmar la oferta."), "ok");
+      onStatus?.(tr("Settlement request created (server-verified). Counterparty can now build/sign the offer.", "Solicitud de liquidación creada (verificada por servidor). La contraparte ya puede construir/firmar la oferta."), "ok");
     } catch (e) {
       onStatus?.(e instanceof Error ? e.message : String(e), "error");
     } finally {
@@ -132,14 +133,14 @@ export function StreamsTab({
     if (!current) throw new Error("No settlement request found for this stream");
     setSettleBusy(key);
     try {
-      onStatus?.(tr("Building settlement tx...", "Construyendo tx de liquidaci?n..."), "info");
+      onStatus?.(tr("Building settlement tx...", "Construyendo tx de liquidación..."), "info");
       const unsigned = await contract.mutualEarlySettle({
         streamUtxo: s.utxo,
         settleAmount: BigInt(current.settleAmount),
         lockerAddress: current.lockerAddress,
       });
       const unsignedCbor = unsigned.tx;
-      onStatus?.(tr("Sign the settlement tx in your wallet (offer step, partial sign)...", "Firma la tx de liquidaci?n en tu wallet (paso oferta, firma parcial)..."), "info");
+      onStatus?.(tr("Sign the settlement tx in your wallet (offer step, partial sign)...", "Firma la tx de liquidación en tu wallet (paso oferta, firma parcial)..."), "info");
       const signedCbor = await (wallet as any).signTx(unsignedCbor, true);
       const row = await offerSettlement({
         apiBase: apiBase || apiBaseDefault(),
@@ -171,46 +172,54 @@ export function StreamsTab({
       if (!fresh.txCbor) throw new Error("Offer has no txCbor");
 
       // Local safety gate (defense in depth): verify the offered tx before co-signing.
-      if (feeCollectorAddress) {
-        onStatus?.(tr("Verifying offered tx locally...", "Verificando tx ofrecida localmente..."), "info");
-        const cosignerRole = pkh === s.datum.schedule.locker.hash ? "locker" : "beneficiary";
-        try {
-          await verifySettlementTx({
-            txCbor: fresh.txCbor,
-            streamUtxo: s.utxo as any,
-            settleAmount: BigInt(fresh.settleAmount),
-            feeCollectorAddress,
-            buyoutFeeBps,
-            cosignerRole,
-            networkId: network === "mainnet" ? 1 : 0,
-            lockerAddress: fresh.lockerAddress,
-            resolve: async (refs) => {
-              if (!provider) throw new Error("Provider not ready");
-              const uniq = new Map(refs.map((r) => [`${r.txHash}#${r.outputIndex}`, r]));
-              const out: any[] = [];
-              for (const ref of uniq.values()) {
-                const utxos: UTxO[] = await (provider as any).fetchUTxOs(ref.txHash);
-                const match = utxos.find((u) => u.input.txHash === ref.txHash && u.input.outputIndex === ref.outputIndex);
-                if (!match) throw new Error(`UTxO not found on chain: ${ref.txHash}#${ref.outputIndex}`);
-                out.push({ input: { txHash: ref.txHash, outputIndex: ref.outputIndex }, output: match.output });
-              }
-              return out;
-            },
-          });
-        } catch (e: any) {
-          // Block on real verification failures; only warn if chain resolution was unavailable.
-          if (e && e.name === "SettlementVerificationError" && e.unavailable) {
-            console.warn("Local settlement verify unavailable; relying on server verification:", e);
-            onStatus?.(tr("Local verify unavailable (server already verified). Proceeding to co-sign...", "Verificaci?n local no disponible (servidor ya verific?). Continuando a co-firmar..."), "info");
-          } else {
-            throw e;
-          }
+      if (!feeCollectorAddress) {
+        throw new Error("Protocol settings not loaded; cannot verify the settlement");
+      }
+      if (fresh.lockerAddress !== address) {
+        throw new Error("The server returned a different locker address than your wallet");
+      }
+      onStatus?.(tr("Verifying offered tx locally...", "Verificando tx ofrecida localmente..."), "info");
+      const cosignerRole = pkh === s.datum.schedule.locker.hash ? "locker" : "beneficiary";
+      try {
+        await verifySettlementTx({
+          txCbor: fresh.txCbor,
+          streamUtxo: s.utxo as any,
+          settleAmount: BigInt(fresh.settleAmount),
+          feeCollectorAddress,
+          buyoutFeeBps,
+          cosignerRole,
+          networkId: network === "mainnet" ? 1 : 0,
+          lockerAddress: address,
+          resolve: async (refs) => {
+            if (!provider) throw new Error("Provider not ready");
+            const uniq = new Map(refs.map((r) => [`${r.txHash}#${r.outputIndex}`, r]));
+            const out: any[] = [];
+            for (const ref of uniq.values()) {
+              const utxos: UTxO[] = await (provider as any).fetchUTxOs(ref.txHash);
+              const match = utxos.find((u) => u.input.txHash === ref.txHash && u.input.outputIndex === ref.outputIndex);
+              if (!match) throw new Error(`UTxO not found on chain: ${ref.txHash}#${ref.outputIndex}`);
+              out.push({ input: { txHash: ref.txHash, outputIndex: ref.outputIndex }, output: match.output });
+            }
+            return out;
+          },
+        });
+      } catch (e: any) {
+        if (e && e.name === "SettlementVerificationError" && e.unavailable) {
+          throw new Error(
+            tr(
+              "Could not verify the transaction against chain data. Not signing. Retry.",
+              "No se pudo verificar la transacci?n con datos de la cadena. No se firm?. Reintenta.",
+            ),
+          );
         }
+        throw e;
       }
 
-      onStatus?.(tr("Co-signing the server-verified settlement tx...", "Co-firmando la tx de liquidaci?n verificada por el servidor..."), "info");
+      await assertNoOwnInputs(wallet, fresh.txCbor);
+
+      onStatus?.(tr("Co-signing the server-verified settlement tx...", "Co-firmando la tx de liquidación verificada por el servidor..."), "info");
       const signedCbor = await (wallet as any).signTx(fresh.txCbor, true);
-      onStatus?.(tr("Submitting settlement tx...", "Enviando tx de liquidaci?n..."), "info");
+      onStatus?.(tr("Submitting settlement tx...", "Enviando tx de liquidación..."), "info");
       const txHash = await (wallet as any).submitTx(signedCbor);
       const row = await completeSettlement({
         apiBase: apiBase || apiBaseDefault(),
@@ -221,7 +230,7 @@ export function StreamsTab({
         txCbor: signedCbor,
       });
       upsertSettlement(row);
-      onStatus?.(tr(`Settlement submitted: ${txHash}`, `Liquidaci?n enviada: ${txHash}`), "ok");
+      onStatus?.(tr(`Settlement submitted: ${txHash}`, `Liquidación enviada: ${txHash}`), "ok");
       onRefresh();
     } catch (e) {
       onStatus?.(e instanceof Error ? e.message : String(e), "error");
@@ -245,7 +254,7 @@ export function StreamsTab({
         settlementId: current.id,
       });
       upsertSettlement(row);
-      onStatus?.(tr("Settlement cancelled.", "Liquidaci?n cancelada."), "ok");
+      onStatus?.(tr("Settlement cancelled.", "Liquidación cancelada."), "ok");
     } catch (e) {
       onStatus?.(e instanceof Error ? e.message : String(e), "error");
     } finally {
@@ -844,17 +853,17 @@ export function StreamsTab({
                   <div className="lv-inline-drawer">
                     <strong style={{ display: "block", marginBottom: 6 }}>
                       {tr(
-                        "Dynamic Discounting ? MutualEarlySettle (2-step co-sign)",
-                        "Descuento Din?mico ? MutualEarlySettle (co-firma en 2 pasos)",
+                        "Dynamic Discounting — MutualEarlySettle (2-step co-sign)",
+                        "Descuento Dinámico — MutualEarlySettle (co-firma en 2 pasos)",
                       )}
                     </strong>
                     <p style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 0, marginBottom: 10 }}>
                       {tr(
                         "Safe 2-step flow: (1) locker requests, (2) counterparty builds+signs+offers (server verifies tx), (3) locker reviews and co-signs+submits. The server never signs and never moves funds.",
-                        "Flujo seguro en 2 pasos: (1) locker solicita, (2) contraparte construye+firma+oferta (servidor verifica tx), (3) locker revisa y co-firma+env?a. El servidor nunca firma ni mueve fondos.",
+                        "Flujo seguro en 2 pasos: (1) locker solicita, (2) contraparte construye+firma+oferta (servidor verifica tx), (3) locker revisa y co-firma+envía. El servidor nunca firma ni mueve fondos.",
                       )}
                     </p>
-                    <label className="lv-label">{tr("Early Settlement Amount (ADA, min 5)", "Monto de Liquidaci?n Anticipada (ADA, m?n 5)")}</label>
+                    <label className="lv-label">{tr("Early Settlement Amount (ADA, min 5)", "Monto de Liquidación Anticipada (ADA, mín 5)")}</label>
                     <input
                       className="lv-input mono"
                       type="number"
@@ -870,11 +879,11 @@ export function StreamsTab({
                           <div className="mono" style={{ fontWeight: 700, color: "#34d399" }}>{fmtAda(split.sellerNet)} ADA</div>
                         </div>
                         <div>
-                          <div style={{ fontSize: 11, color: "var(--text-muted)" }}>{tr("Treasury Savings Unlocked", "Ahorro Tesorer?a Liberado")}</div>
+                          <div style={{ fontSize: 11, color: "var(--text-muted)" }}>{tr("Treasury Savings Unlocked", "Ahorro Tesorería Liberado")}</div>
                           <div className="mono" style={{ fontWeight: 700, color: "#38bdf8" }}>+{fmtAda(daoSavings)} ADA</div>
                         </div>
                         <div>
-                          <div style={{ fontSize: 11, color: "var(--text-muted)" }}>{tr("Protocol Fee (0.30%)", "Comisi?n Protocolo (0.30%)")}</div>
+                          <div style={{ fontSize: 11, color: "var(--text-muted)" }}>{tr("Protocol Fee (0.30%)", "Comisión Protocolo (0.30%)")}</div>
                           <div className="mono" style={{ fontWeight: 700 }}>{fmtAda(split.fee)} ADA</div>
                         </div>
                       </div>
@@ -882,9 +891,9 @@ export function StreamsTab({
 
                     {sr && (
                       <div style={{ marginTop: 12, padding: 10, borderRadius: 8, background: "rgba(255,255,255,0.04)", fontSize: 12 }}>
-                        <div><strong>{tr("Settlement", "Liquidaci?n")}:</strong> <span className="mono">{sr.id.slice(0, 12)}?</span> ? <span className="lv-pill">{sr.status}</span></div>
+                        <div><strong>{tr("Settlement", "Liquidación")}:</strong> <span className="mono">{sr.id.slice(0, 12)}…</span> · <span className="lv-pill">{sr.status}</span></div>
                         <div className="mono" style={{ marginTop: 4, color: "var(--text-muted)", wordBreak: "break-all" }}>
-                          {tr("Amount", "Monto")}: {fmtAda(BigInt(sr.settleAmount))} ADA ? {tr("Locker", "Locker")}: {shortHash(sr.lockerAddress, 14, 10)}
+                          {tr("Amount", "Monto")}: {fmtAda(BigInt(sr.settleAmount))} ADA · {tr("Locker", "Locker") }: {shortHash(sr.lockerAddress, 14, 10)}
                         </div>
                       </div>
                     )}
@@ -896,7 +905,7 @@ export function StreamsTab({
                           disabled={busy || thisBusy || !validSettle}
                           onClick={() => doRequestSettlement(s)}
                         >
-                          {thisBusy ? tr("Working...", "Trabajando...") : tr("1) Request Settlement (locker)", "1) Solicitar Liquidaci?n (locker)")}
+                          {thisBusy ? tr("Working...", "Trabajando...") : tr("1) Request Settlement (locker)", "1) Solicitar Liquidación (locker)")}
                         </button>
                       )}
                       {isBeneficiaryParty && sr && sr.status === "requested" && (
