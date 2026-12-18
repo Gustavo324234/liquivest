@@ -14,7 +14,7 @@ export async function assertNoOwnInputs(wallet: BrowserWallet, txCbor: string): 
   for (const input of body.inputs().values()) {
     refs.push({ txHash: input.transactionId().toString().toLowerCase(), outputIndex: Number(input.index()) });
   }
-  const collaterals = (body as unknown as { collateral?: () => { values: () => Iterable<{ transactionId: () => { toString: () => string }; index: () => number | bigint }> } | undefined }).collateral?.();
+  const collaterals = body.collateral();
   if (collaterals) {
     for (const input of collaterals.values()) {
       refs.push({ txHash: input.transactionId().toString().toLowerCase(), outputIndex: Number(input.index()) });
