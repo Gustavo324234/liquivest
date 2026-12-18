@@ -20,6 +20,10 @@ import {
   type SettlementRow,
 } from "../settlements.ts";
 import { assertNoOwnInputs } from "../settlement-guards.ts";
+import {
+  assertSameStreamUtxo,
+  fetchStreamUtxoIndependent,
+} from "../independent-chain.ts";
 import type { Lang } from "../i18n.tsx";
 import {
   calcImpliedYield,
@@ -178,12 +182,24 @@ export function StreamsTab({
       if (fresh.lockerAddress !== address) {
         throw new Error("The server returned a different locker address than your wallet");
       }
+
+      onStatus?.(
+        tr(
+          "Checking stream UTxO through an independent chain provider...",
+          "Verificando el UTxO del stream con un proveedor independiente de cadena...",
+        ),
+        "info",
+      );
+      const networkId = network === "mainnet" ? 1 : 0;
+      const independentUtxo = await fetchStreamUtxoIndependent(networkId, s.utxo.input);
+      assertSameStreamUtxo(s.utxo, independentUtxo);
+
       onStatus?.(tr("Verifying offered tx locally...", "Verificando tx ofrecida localmente..."), "info");
       const cosignerRole = pkh === s.datum.schedule.locker.hash ? "locker" : "beneficiary";
       try {
         await verifySettlementTx({
           txCbor: fresh.txCbor,
-          streamUtxo: s.utxo as any,
+          streamUtxo: independentUtxo as any,
           settleAmount: BigInt(fresh.settleAmount),
           feeCollectorAddress,
           buyoutFeeBps,
