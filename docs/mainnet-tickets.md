@@ -546,29 +546,31 @@ Puesta en producciÃ³n de la infraestructura en el VPS, cierre de revisiÃ³n adver
 
 ## Estado de implementacion (actualizado 2026-12-17, sesion frontend)
 
-> Nota: esta seccion documenta cambios hechos en esta sesion. No se toco on-chain/ ni el ABI.
+> Nota: esta seccion documenta cambios hechos en esta sesion. No se toco `on-chain/` ni el ABI.
 
-### LV-17 (parcial / en arbol, sin commit)
-- Alineacion frontend al ABI/off-chain actual (drift corregido, cd frontend && npx tsc --noEmit pasa):
-  - rontend/src/utils.ts, rontend/src/components/FactoringMarketTab.tsx: uyoutAsk -> uyout: BuyoutTerms (skAmount, skPolicy/askName, deadline), filtros de solvencia/deadline actualizados.
-  - rontend/src/components/StreamsTab.tsx: eliminado Top-Up (ya no existe en contrato); listForBuyout usa firma plana actual; 	ransferBeneficiary envia 
-ewBeneficiaryStake; mutualEarlySettle envia lockerAddress + settleAmount.
-  - rontend/src/components/CreateStreamTab.tsx: usa sset (singular) en vez de ssets.
-  - rontend/src/components/SmartWalletTab.tsx: adaptado a SmartWalletTreasury actual (liquivestScriptHash/liquivestStreamAddress/maxFeeLovelace, mintWalletToken(seed), firmas vigentes). Requiere configurar address/hash del stream destino para construir la boveda.
-- Ya presente/confirmado en codigo LV-17: selector explicito Mainnet/Preprod Sandbox + banner + bloqueo build/firma por mismatch de red (rontend/src/App.tsx); provider solo por proxy backend (rontend/src/provider.ts, /api/provider/:network, /api/streams/:network); sin VITE_*_API_KEY (rontend/.env.example); filtro de UTxOs gastados/colateral vivo (rontend/src/live-utxos.ts); proxy /api en rontend/vite.config.ts.
+### LV-17 (parcial / en arbol)
+- Alineacion frontend al ABI/off-chain actual (drift corregido, `cd frontend && npx tsc --noEmit` pasa):
+  - `frontend/src/utils.ts`, `frontend/src/components/FactoringMarketTab.tsx`: `buyoutAsk` -> `buyout: BuyoutTerms` (`askAmount`, `askPolicy/askName`, `deadline`), filtros de solvencia/deadline actualizados.
+  - `frontend/src/components/StreamsTab.tsx`: eliminado Top-Up (ya no existe en contrato); `listForBuyout` usa firma plana actual; `transferBeneficiary` envia `newBeneficiaryStake`; `mutualEarlySettle` envia `lockerAddress` + `settleAmount`.
+  - `frontend/src/components/CreateStreamTab.tsx`: usa `asset` (singular) en vez de `assets`.
+  - `frontend/src/components/SmartWalletTab.tsx`: adaptado a `SmartWalletTreasury` actual (`liquivestScriptHash`/`liquivestStreamAddress`/`maxFeeLovelace`, `mintWalletToken(seed)`, firmas vigentes). Requiere configurar address/hash del stream destino para construir la boveda.
+- Ya presente/confirmado en codigo LV-17: selector explicito `Mainnet`/`Preprod Sandbox` + banner + bloqueo build/firma por mismatch de red (`frontend/src/App.tsx`); provider solo por proxy backend (`frontend/src/provider.ts`, `/api/provider/:network`, `/api/streams/:network`); sin `VITE_*_API_KEY` (`frontend/.env.example`); filtro de UTxOs gastados/colateral vivo (`frontend/src/live-utxos.ts`); proxy `/api` en `frontend/vite.config.ts`.
 - Pendiente: smoke manual E2E en Preprod/Mainnet selector + validacion UX completa.
 
-### LV-18 (parcial / en arbol, sin commit)
-- Nuevo rontend/src/settlements.ts: cliente de handoff /api/settlements/:network con firma CIP-8 canonica (uildSignedRequest de liquivest-off-chain, browser-safe) + firma CIP-30 wallet.signData(messageHex, address). Envia headers x-liquivest-signature, x-liquivest-key, x-liquivest-message-hex. Acciones: request/offer/complete/cancel/get.
-- rontend/src/components/StreamsTab.tsx: drawer de MutualEarlySettle convertido a flujo real de 2 pasos (estado por stream):
+### LV-18 (parcial / en arbol)
+- Nuevo `frontend/src/settlements.ts`: cliente de handoff `/api/settlements/:network` con firma CIP-8 canonica (`buildSignedRequest` de `liquivest-off-chain`, browser-safe) + firma CIP-30 `wallet.signData(messageHex, address)`. Envia headers `x-liquivest-signature`, `x-liquivest-key`, `x-liquivest-message-hex`. Acciones: request/offer/complete/cancel/get.
+- `frontend/src/components/StreamsTab.tsx`: drawer de MutualEarlySettle convertido a flujo real de 2 pasos (estado por stream):
   1. Locker solicita settlement firmado (servidor valida party/stream/monto/locker).
-  2. Contraparte construye tx (contract.mutualEarlySettle), firma parcialmente en wallet (signTx, partial) y oferta; el servidor verifica la tx (erifySettlementTx) antes de guardarla.
-  3. Locker obtiene oferta, ejecuta verificacion local de seguridad (erifySettlementTx con eeCollectorAddress/uyoutFeeBps de settings; si falla por resolucion de cadena no disponible advierte y continua porque el servidor ya verifico, pero bloquea en fallos reales), co-firma, envia (submitTx) y marca complete (el servidor exige tx id igual al ofrecido). Cancelacion disponible para ambas partes.
-- rontend/src/App.tsx: pasa wallet, provider, piBase, eeCollectorAddress, onStatus a StreamsTab.
-- Orderbook multi-asset (base): rontend/src/components/FactoringMarketTab.tsx muestra listados con ask en token (etiqueta de token) y no fabrica APR/descuento para asks no-ADA; asks ADA mantienen APR/descuento/ganancia.
-- Pendiente LV-18: smoke E2E real en Preprod con 2 wallets (comportamiento de signTx parcial varia por wallet), UX de revision detallada de tx ofrecida (mostrar desglose completo antes de co-firmar), y soporte multisig completo en UI (el contrato lo contempla; handoff actual autentica por key hash CIP-8).
+  2. Contraparte construye tx (`contract.mutualEarlySettle`), firma parcialmente en wallet (`signTx`, partial) y oferta; el servidor verifica la tx (`verifySettlementTx`) antes de guardarla.
+  3. Locker obtiene oferta, ejecuta verificacion local de seguridad (`verifySettlementTx` con `feeCollectorAddress`/`buyoutFeeBps` de settings; si la verificacion no esta disponible por falta de datos de cadena, aborta y no firma; si falla, aborta), verifica que la tx no gaste UTxOs propios (`assertNoOwnInputs`), co-firma, envia (`submitTx`) y marca complete (el servidor exige tx id igual al ofrecido). Cancelacion disponible para ambas partes.
+- `frontend/src/App.tsx`: pasa `wallet`, `provider`, `apiBase`, `feeCollectorAddress`, `onStatus` a `StreamsTab`.
+- Orderbook multi-asset (base): `frontend/src/components/FactoringMarketTab.tsx` muestra listados con ask en token (etiqueta de token) y no fabrica APR/descuento para asks no-ADA; asks ADA mantienen APR/descuento/ganancia.
+- Pendiente LV-18: smoke E2E real en Preprod con 2 wallets (comportamiento de `signTx` parcial varia por wallet), UX de revision detallada de tx ofrecida (mostrar desglose completo antes de co-firmar), y soporte multisig completo en UI (el contrato lo contempla; handoff actual autentica por key hash CIP-8).
+
+### VF-25 (aplicado)
+- `frontend/src/components/StreamsTab.tsx` + `frontend/src/settlement-guards.ts`: la co-firma ya no continua si falta `feeCollectorAddress`, si `verifySettlementTx` falla (incluido `unavailable`), o si el locker devuelto por el servidor no coincide con la wallet conectada. Se usa la direccion conectada como `lockerAddress` en la verificacion local y se bloquea la firma si la tx gasta UTxOs propios del co-firmante.
 
 ### Verificacion ejecutada
-- cd frontend && npx tsc --noEmit ?
-- cd server && npx vitest run ? (10 archivos, 84 tests) — ejecutado en esta sesion.
-- cd off-chain && npm test ? (64 passed, 3 skipped) — ejecutado antes en esta sesion (sin cambios off-chain posteriores).
+- `cd frontend && npx tsc --noEmit` OK
+- `cd server && npx vitest run` OK (10 archivos, 84 tests) - ejecutado en esta sesion.
+- `cd off-chain && npm test` OK (64 passed, 3 skipped) - ejecutado antes en esta sesion (sin cambios off-chain posteriores).
