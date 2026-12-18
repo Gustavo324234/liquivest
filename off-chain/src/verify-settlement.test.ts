@@ -58,6 +58,9 @@ const EARLY_KEY_REF: OutRef = { txHash: "00".repeat(32), outputIndex: 0 };
 const OWN_REF_CBOR = serializeData(
   mOutputReference(STREAM_REF.txHash, STREAM_REF.outputIndex),
 );
+const OTHER_OWN_REF_CBOR = serializeData(
+  mOutputReference(LOCKER_FEE_REF.txHash, LOCKER_FEE_REF.outputIndex),
+);
 
 function makeStreamUtxo(opts: {
   isAda: boolean;
@@ -103,7 +106,14 @@ type TxOutputSpec = {
   coin: bigint;
   assets?: Map<string, bigint>;
   inlineDatumCbor?: string;
+  referenceScript?: unknown;
 };
+
+function plutusV3ReferenceScript(): unknown {
+  return cst.Script.newPlutusV3Script(
+    new cst.PlutusV3Script(cst.HexBlob("00")),
+  ).toCore();
+}
 
 function buildRawTxCbor(spec: {
   inputs: OutRef[];
@@ -134,6 +144,9 @@ function buildRawTxCbor(spec: {
       };
       if (o.inlineDatumCbor) {
         out.datum = cst.PlutusData.fromCbor(cst.HexBlob(o.inlineDatumCbor)).toCore();
+      }
+      if (o.referenceScript !== undefined) {
+        out.scriptReference = o.referenceScript;
       }
       return out;
     }),
@@ -270,6 +283,7 @@ describe("verifySettlementTx (LV-11)", () => {
     {
       address: LOCKER_ADDR,
       coin: ADA_SAVINGS + 9_500_000n,
+      inlineDatumCbor: OWN_REF_CBOR,
     },
   ];
 
@@ -327,6 +341,7 @@ describe("verifySettlementTx (LV-11)", () => {
           address: LOCKER_ADDR,
           coin: 8_500_000n,
           assets: new Map([[TUSDM_UNIT, total - settle]]),
+          inlineDatumCbor: OWN_REF_CBOR,
         },
       ],
       defaultRedeemerAmount: settle,
@@ -566,7 +581,7 @@ describe("verifySettlementTx (LV-11)", () => {
         networkId: 0,
         resolve: resolveAll,
       }),
-    ).rejects.toThrow(/Locker discount savings diverted/i);
+    ).rejects.toThrow(/locker savings/i);
   });
 
   it("Mutation 10: rejects unresolvable / forged input UTxO", async () => {
@@ -643,6 +658,7 @@ describe("verifySettlementTx (LV-11)", () => {
           address: LOCKER_ADDR,
           coin: 8_500_000n,
           assets: new Map([[TUSDM_UNIT, total - settle]]),
+          inlineDatumCbor: OWN_REF_CBOR,
         },
       ],
       defaultRedeemerAmount: settle,
@@ -904,5 +920,199 @@ describe("verifySettlementTx (LV-11)", () => {
         resolve: resolveAll,
       }),
     ).rejects.toThrow(/stream script/i);
+  });
+
+  it("VF-29: rejects locker savings without the stream OutputReference datum", async () => {
+    const outputs = honestAdaOutputs();
+    delete outputs[2]!.inlineDatumCbor;
+    const txCbor = buildRawTxCbor({
+      inputs: [STREAM_REF, LOCKER_FEE_REF],
+      collaterals: [LOCKER_COLLAT_REF],
+      outputs,
+      defaultRedeemerAmount: ADA_SETTLE,
+    });
+
+    await expect(
+      verifySettlementTx({
+        txCbor,
+        streamUtxo: adaStream,
+        settleAmount: ADA_SETTLE,
+        feeCollectorAddress: FEE_ADDR,
+        buyoutFeeBps: BUYOUT_FEE_BPS,
+        cosignerRole: "beneficiary",
+        lockerAddress: LOCKER_ADDR,
+        networkId: 0,
+        resolve: resolveAll,
+      }),
+    ).rejects.toThrow(/locker savings/i);
+  });
+
+  it("VF-29: rejects locker savings tagged with another OutputReference", async () => {
+    const outputs = honestAdaOutputs();
+    outputs[2]!.inlineDatumCbor = OTHER_OWN_REF_CBOR;
+    const txCbor = buildRawTxCbor({
+      inputs: [STREAM_REF, LOCKER_FEE_REF],
+      collaterals: [LOCKER_COLLAT_REF],
+      outputs,
+      defaultRedeemerAmount: ADA_SETTLE,
+    });
+
+    await expect(
+      verifySettlementTx({
+        txCbor,
+        streamUtxo: adaStream,
+        settleAmount: ADA_SETTLE,
+        feeCollectorAddress: FEE_ADDR,
+        buyoutFeeBps: BUYOUT_FEE_BPS,
+        cosignerRole: "beneficiary",
+        lockerAddress: LOCKER_ADDR,
+        networkId: 0,
+        resolve: resolveAll,
+      }),
+    ).rejects.toThrow(/locker savings/i);
+  });
+
+  it("VF-29: rejects locker savings carrying a reference script", async () => {
+    const outputs = honestAdaOutputs();
+    outputs[2]!.referenceScript = plutusV3ReferenceScript();
+    const txCbor = buildRawTxCbor({
+      inputs: [STREAM_REF, LOCKER_FEE_REF],
+      collaterals: [LOCKER_COLLAT_REF],
+      outputs,
+      defaultRedeemerAmount: ADA_SETTLE,
+    });
+
+    await expect(
+      verifySettlementTx({
+        txCbor,
+        streamUtxo: adaStream,
+        settleAmount: ADA_SETTLE,
+        feeCollectorAddress: FEE_ADDR,
+        buyoutFeeBps: BUYOUT_FEE_BPS,
+        cosignerRole: "beneficiary",
+        lockerAddress: LOCKER_ADDR,
+        networkId: 0,
+        resolve: resolveAll,
+      }),
+    ).rejects.toThrow(/locker savings/i);
+  });
+
+  it("VF-29: accepts locker savings split across two tagged outputs", async () => {
+    const outputs = honestAdaOutputs();
+    outputs[2]!.coin = ADA_SAVINGS / 2n + 9_500_000n;
+    outputs.push({ address: LOCKER_ADDR, coin: ADA_SAVINGS / 2n, inlineDatumCbor: OWN_REF_CBOR });
+    const txCbor = buildRawTxCbor({
+      inputs: [STREAM_REF, LOCKER_FEE_REF],
+      collaterals: [LOCKER_COLLAT_REF],
+      outputs,
+      defaultRedeemerAmount: ADA_SETTLE,
+    });
+
+    const verified = await verifySettlementTx({
+      txCbor,
+      streamUtxo: adaStream,
+      settleAmount: ADA_SETTLE,
+      feeCollectorAddress: FEE_ADDR,
+      buyoutFeeBps: BUYOUT_FEE_BPS,
+      cosignerRole: "beneficiary",
+      lockerAddress: LOCKER_ADDR,
+      networkId: 0,
+      resolve: resolveAll,
+    });
+    expect(verified.lockerSavings).toBe(ADA_SAVINGS);
+  });
+
+  it("VF-29: rejects locker-as-fee-collector when only the fee output exists", async () => {
+    const txCbor = buildRawTxCbor({
+      inputs: [STREAM_REF, LOCKER_FEE_REF],
+      collaterals: [LOCKER_COLLAT_REF],
+      outputs: [
+        {
+          address: BENEFICIARY_ADDR,
+          coin: ADA_SELLER_NET,
+          inlineDatumCbor: OWN_REF_CBOR,
+        },
+        { address: LOCKER_ADDR, coin: ADA_FEE, inlineDatumCbor: OWN_REF_CBOR },
+      ],
+      defaultRedeemerAmount: ADA_SETTLE,
+    });
+
+    await expect(
+      verifySettlementTx({
+        txCbor,
+        streamUtxo: adaStream,
+        settleAmount: ADA_SETTLE,
+        feeCollectorAddress: LOCKER_ADDR,
+        buyoutFeeBps: BUYOUT_FEE_BPS,
+        cosignerRole: "beneficiary",
+        lockerAddress: LOCKER_ADDR,
+        networkId: 0,
+        resolve: resolveAll,
+      }),
+    ).rejects.toThrow(/locker savings/i);
+  });
+
+  it("VF-29: accepts locker-as-fee-collector with fee plus tagged savings", async () => {
+    const txCbor = buildRawTxCbor({
+      inputs: [STREAM_REF, LOCKER_FEE_REF],
+      collaterals: [LOCKER_COLLAT_REF],
+      outputs: [
+        {
+          address: BENEFICIARY_ADDR,
+          coin: ADA_SELLER_NET,
+          inlineDatumCbor: OWN_REF_CBOR,
+        },
+        { address: LOCKER_ADDR, coin: ADA_FEE, inlineDatumCbor: OWN_REF_CBOR },
+        {
+          address: LOCKER_ADDR,
+          coin: ADA_SAVINGS,
+          inlineDatumCbor: OWN_REF_CBOR,
+        },
+      ],
+      defaultRedeemerAmount: ADA_SETTLE,
+    });
+
+    const verified = await verifySettlementTx({
+      txCbor,
+      streamUtxo: adaStream,
+      settleAmount: ADA_SETTLE,
+      feeCollectorAddress: LOCKER_ADDR,
+      buyoutFeeBps: BUYOUT_FEE_BPS,
+      cosignerRole: "beneficiary",
+      lockerAddress: LOCKER_ADDR,
+      networkId: 0,
+      resolve: resolveAll,
+    });
+    expect(verified.lockerSavings).toBe(ADA_SAVINGS);
+  });
+
+  it("VF-29: accepts zero savings with no locker output", async () => {
+    const { fee, sellerNet } = computeFeeSplit(ADA_TOTAL, true, BUYOUT_FEE_BPS);
+    const txCbor = buildRawTxCbor({
+      inputs: [STREAM_REF, LOCKER_FEE_REF],
+      collaterals: [LOCKER_COLLAT_REF],
+      outputs: [
+        {
+          address: BENEFICIARY_ADDR,
+          coin: sellerNet,
+          inlineDatumCbor: OWN_REF_CBOR,
+        },
+        { address: FEE_ADDR, coin: fee, inlineDatumCbor: OWN_REF_CBOR },
+      ],
+      defaultRedeemerAmount: ADA_TOTAL,
+    });
+
+    const verified = await verifySettlementTx({
+      txCbor,
+      streamUtxo: adaStream,
+      settleAmount: ADA_TOTAL,
+      feeCollectorAddress: FEE_ADDR,
+      buyoutFeeBps: BUYOUT_FEE_BPS,
+      cosignerRole: "beneficiary",
+      lockerAddress: LOCKER_ADDR,
+      networkId: 0,
+      resolve: resolveAll,
+    });
+    expect(verified.lockerSavings).toBe(0n);
   });
 });

@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   type NativeScript,
+  mOutputReference,
   pubKeyAddress,
   scriptAddress,
   serializeAddressObj,
@@ -431,6 +432,15 @@ describe("LiquiVestContract SDK (LV-08)", () => {
     expect(outputs[2].output.address).toBe(lockerAddress);
     expect(outputs[2].output.amount.multiasset[tusdmPolicy][tusdmHex]).toBe("10000");
     expect(outputs[2].output.amount.coin).toBe(String(MIN_FEE_UTXO_LOVELACE));
+    expect(outputs[2].output.plutus_data).toEqual({
+      type: "DATA",
+      value: {
+        type: "CBOR",
+        hex: serializeData(
+          mOutputReference(dummyUtxo.input.txHash, dummyUtxo.input.outputIndex),
+        ),
+      },
+    });
   });
 
   it("builds mutualEarlySettle in ADA and returns savings to lockerAddress", async () => {
@@ -492,5 +502,68 @@ describe("LiquiVestContract SDK (LV-08)", () => {
     expect(outputs[1].output.address).toBe(feeCollectorAddr);
     expect(outputs[2].output.address).toBe(lockerAddress);
     expect(outputs[2].output.amount.coin).toBe("20000000"); // 100M - 80M savings
+    expect(outputs[2].output.plutus_data).toEqual({
+      type: "DATA",
+      value: {
+        type: "CBOR",
+        hex: serializeData(
+          mOutputReference(dummyUtxo.input.txHash, dummyUtxo.input.outputIndex),
+        ),
+      },
+    });
+  });
+
+  it("does not add a locker output when mutualEarlySettle has zero savings", async () => {
+    const contract = makeContract();
+    const feeCollectorAddr = serializeAddressObj(scriptAddress("99".repeat(28)), 0);
+    const lockerAddress = serializeAddressObj(pubKeyAddress("44".repeat(28)), 0);
+    const datum: StreamDatum = {
+      schedule: {
+        beneficiary: { kind: "key", hash: "11".repeat(28) },
+        locker: { kind: "key", hash: "22".repeat(28) },
+        vesting: [{ policyId: "", assetName: "", total: 100_000_000n }],
+        startTime: 1000,
+        endTime: 10_000,
+        recoveryTime: 20_000,
+      },
+      beneficiaryStake: { kind: "key", hash: "33".repeat(28) },
+      revocable: false,
+      buyout: null,
+    };
+    const dummyUtxo: UTxO = {
+      input: { txHash: "ee".repeat(32), outputIndex: 0 },
+      output: {
+        address: contract.getStreamAddress("55".repeat(28)),
+        amount: [{ unit: "lovelace", quantity: "100000000" }],
+        plutusData: serializeData(streamDatumToData(datum)),
+      },
+    };
+
+    let capturedParts: any[] = [];
+    (contract as any).fetchSettingsRef = async () => ({
+      utxo: {
+        input: { txHash: "dd".repeat(32), outputIndex: 0 },
+        output: {
+          address: contract.getStreamAddress(),
+          amount: [{ unit: "lovelace", quantity: "2000000" }],
+        },
+      },
+      params: { paused: false, buyoutFeeBps: 100, feeCollector: feeCollectorAddr, maxValidityMs: 600_000 },
+    });
+    (contract.builder as any).build = async (parts: any[]) => {
+      capturedParts = parts;
+      return { unsignedTx: "mock-mutual-settle-zero-savings" };
+    };
+
+    await contract.mutualEarlySettle({
+      streamUtxo: dummyUtxo,
+      settleAmount: 100_000_000n,
+      lockerAddress,
+      nowMs: 2_000,
+    });
+
+    const outputs = capturedParts.filter((p) => p.kind === "output");
+    expect(outputs).toHaveLength(2);
+    expect(outputs.some((p) => p.output.address === lockerAddress)).toBe(false);
   });
 });

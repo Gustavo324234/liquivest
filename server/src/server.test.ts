@@ -159,6 +159,7 @@ function honestSettlementCbor(
       {
         address: overrides.lockerOutputAddress ?? ctx.locker.address,
         coin: 20_000_000n,
+        inlineDatumCbor: ownRef,
       },
     ],
     fee: 500_000n,

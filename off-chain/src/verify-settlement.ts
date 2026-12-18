@@ -428,12 +428,19 @@ export async function verifySettlementTx(
     }
     const address = o.address().toBech32();
     const creds = addressCreds(address);
+    let hasReferenceScript = false;
+    try {
+      hasReferenceScript = o.scriptRef() !== undefined;
+    } catch {
+      hasReferenceScript = false;
+    }
     return {
       address,
       paymentScriptHash: creds.script,
       coin: val.coins,
       assets,
       inlineDatum: o.datum()?.asInlineData()?.toCbor(),
+      hasReferenceScript,
     };
   });
 
@@ -492,9 +499,6 @@ export async function verifySettlementTx(
   }
 
   if (lockerSavings > 0n) {
-    const lockerOutputs = outputs.filter((o) => o.address === params.lockerAddress);
-    const lockerReceived = lockerOutputs.reduce((sum, o) => sum + outputAssetQty(o), 0n);
-
     if (params.cosignerRole === "locker") {
       // Full-address exact match: paying locker's payment key with an attacker's
       // stake credential is not acceptable.
@@ -506,7 +510,7 @@ export async function verifySettlementTx(
       );
       if (mismatched.length > 0) {
         throw new SettlementVerificationError(
-          "Locker discount savings sent to an address that does not exactly match lockerAddress",
+          "Rejected locker savings address: does not exactly match lockerAddress",
         );
       }
     } else {
@@ -519,22 +523,40 @@ export async function verifySettlementTx(
       );
       if (mismatched.length > 0) {
         throw new SettlementVerificationError(
-          "Locker discount savings sent to an address other than lockerAddress",
+          "Rejected locker savings address: expected lockerAddress",
         );
       }
     }
 
+    // Savings count only when the output is tagged with the stream OutputReference
+    // and carries no reference script, matching on-chain `expect_locker_savings`.
+    const lockerReceived = outputs
+      .filter(
+        (o) =>
+          o.address === params.lockerAddress &&
+          matchesOwnRefDatum(o.inlineDatum, params.streamUtxo.input) &&
+          !o.hasReferenceScript,
+      )
+      .reduce((sum, o) => sum + outputAssetQty(o), 0n);
+
+    // Mirror on-chain overlap: when fee collector shares the locker payment credential,
+    // the tagged fee payout is not counted as savings.
+    const feeCollectorCreds = addressCreds(params.feeCollectorAddress);
+    const overlap = matchesCred(feeCollectorCreds, datum.schedule.locker) ? fee : 0n;
+    const effectiveLockerSavings = lockerReceived - overlap;
+
     // When the locker is the tx builder (cosignerRole === "beneficiary") and the
     // stream is in ADA, network fee is legitimately deducted from the locker's change.
+    // This allowance only applies to outputs that already satisfy the on-chain tag rule.
     const txFee = BigInt(body.fee());
-    const effectiveLockerReceived =
+    const adjustedLockerSavings =
       isAda && params.cosignerRole === "beneficiary"
-        ? lockerReceived + txFee
-        : lockerReceived;
+        ? effectiveLockerSavings + txFee
+        : effectiveLockerSavings;
 
-    if (effectiveLockerReceived < lockerSavings) {
+    if (adjustedLockerSavings < lockerSavings) {
       throw new SettlementVerificationError(
-        `Locker discount savings diverted or underpaid: expected >= ${lockerSavings}, got ${lockerReceived}`,
+        `Rejected locker savings: expected >= ${lockerSavings}, got ${adjustedLockerSavings}`,
       );
     }
   }

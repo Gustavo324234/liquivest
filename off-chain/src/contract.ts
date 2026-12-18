@@ -1534,6 +1534,7 @@ export class LiquiVestContract {
           output({
             address: lockerAddress,
             value: [{ unit: "lovelace", quantity: savingsLovelace.toString() }],
+            datum: { type: "inline", data: ownRefData },
           }),
         );
       } else {
@@ -1544,6 +1545,7 @@ export class LiquiVestContract {
               { unit: "lovelace", quantity: MIN_FEE_UTXO_LOVELACE.toString() },
               { unit: unitOf(asset.policyId, asset.assetName), quantity: savings.toString() },
             ],
+            datum: { type: "inline", data: ownRefData },
           }),
         );
       }
