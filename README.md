@@ -67,7 +67,7 @@ Built on Plutus V3 and `input-output-hk/contracts-library`, **LiquiVest** separa
 Treasury / DAO
    │  CreateStream (inline StreamDatum + preserved StakeCredential)
    ▼
-LiquiVest Plutus V3 Validator (03626afc...664ccb66) ◀── CIP-31 Ref Input: ProtocolSettings (b34eb433...)
+LiquiVest Plutus V3 Validator (12d05dba...412353) ◀── CIP-31 Ref Input: ProtocolSettings (b34eb433...)
    ├──▶ SplitStream (10–90% parallel eUTxO tranching on revocable milestones or irrevocable receivables)
    ├──▶ Revoke (Fair Clawback via finite upper_bound; accrued→beneficiary, unvested→treasury)
    ├──▶ ConfirmStream (flips approved tranche revocable: True → False for Reverse Factoring)
@@ -77,7 +77,7 @@ LiquiVest Plutus V3 Validator (03626afc...664ccb66) ◀── CIP-31 Ref Input: 
                                                        ceiling + InlineDatum(own_ref) anti-double-satisfaction)
 ```
 
-- **Strict On-Chain Security Enforced Today (**10 Redeemers · 96 Aiken Checks (12 fuzz) · 59 Off-Chain Unit Tests**):**
+- **Strict On-Chain Security Enforced Today (**10 Redeemers · 107 Aiken Tests (13 fuzz) · 13 094 checks with `--max-success 1000` · `stream.spend` hash `12d05dba…` / 9 096 bytes**):**
   - **Non-Custodial Principal:** Emergency `pause_protocol` can only pause secondary settlements (`ListForBuyout`, `BuyoutStream`, `MutualEarlySettle`); it can **never** block `Claim`, `Cancel`, `Revoke`, `CancelBuyout`, `TransferBeneficiary`, or `SplitStream`.
   - **On-Chain Unvested Solvency & Fair-Value Guard:** Every secondary listing and settlement (`ListForBuyout`, `BuyoutStream`, `MutualEarlySettle`) verifies on-chain at consensus-bounded `lower_bound < end_time` that the UTxO physically holds **100% of all unvested schedule assets** (blocking underfunded/fake stream listings on-chain) and caps pure-ADA settlement prices at `<= locked_lovelace`.
   - **Validity Window Safety Floor:** `ProtocolSettings` enforces `buyout_fee_bps <= 500` and `max_validity_ms >= 60,000 ms` so Fair Clawback (`Revoke`) can never be bricked by sub-minute validity parameters.
@@ -95,14 +95,14 @@ LiquiVest Plutus V3 Validator (03626afc...664ccb66) ◀── CIP-31 Ref Input: 
 | `Settings` Policy ID | `b34eb433a3fb805468e8e8e8edf8406a9800ccf8c5d3ff865616eb53` |
 | `Settings` Script Address | `addr_test1wze5adpn50acq4rgar5w3m0cgp4fsqxvlrza8lux2ctwk5cwucdku` |
 | `Settings` Init Tx | `b5a2524aabaabc9af41dffc5a525d6fa56a14fea14606f623fe4f441d63fce17` |
-| `LiquiVest` Stream Script Hash (`HEAD`) | `03626afc569c2d3476ac4c49f941a89eefaff85e1c5e862d664ccb66` |
+| `LiquiVest` Stream Script Hash (`HEAD`) | `12d05dbae5c4385ac44166e761c5888ac4edd5e6695172a95a412353` (VF-26; 9 096 bytes) |
 | `LiquiVest` Script Address (Preprod Treasury) | `addr_test1zrjpjpdzzesknyswfekgh7sslw3kqxvgmn7nzpmmq00wxfnd72uyxgprjgc343xxzvvu50e36l7cehj0yh2jkgymyytqkjjcaq` |
 | `LiquiVest` Script Address (Enterprise) | `addr_test1wrjpjpdzzesknyswfekgh7sslw3kqxvgmn7nzpmmq00wxfspzq7qp` |
 | `Smart Wallet` Script Hash | *Derived per treasury `seedUtxo` + `Settings`* |
 | Landing & Financial Simulator | [https://liquivest.orioncrea.com](https://liquivest.orioncrea.com) |
 | Hosted `Preprod` dApp (CIP-30) | [https://liquivest.orioncrea.com/dapp/](https://liquivest.orioncrea.com/dapp/) |
 
-> **Note (pre-redeploy):** The public Preprod deployment reflects the *previous* schema (12 redeemers, legacy `fee_collector` datum). The `HEAD` validator above uses the current 10-redeemer schema (`fee_collector: Address`); the public deployment will be refreshed with LV-21. The transactions listed below were executed on the previous deployment.
+> **Note (pre-redeploy):** The public Preprod deployment still reflects the *previous* schema (12 redeemers, legacy `fee_collector` datum). The `HEAD` validator above uses the current 10-redeemer schema (`fee_collector: Address`) plus the VF-26 locker-savings guarantee, with hash `12d05dbae5c4385ac44166e761c5888ac4edd5e6695172a95a412353` (9 096 bytes); the public deployment will be redeployed with this new hash in LV-21. The transactions listed below were executed on the previous deployment.
 
 ### Verified `Preprod` Transactions (Full End-to-End Lifecycle)
 

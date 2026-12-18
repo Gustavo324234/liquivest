@@ -228,6 +228,7 @@ Cerrar las vulnerabilidades críticas detectadas en las 4 operaciones secundaria
 - [ ] `CancelBuyout` limpia `buyout: None` aún si `pause_protocol == True`.
 - [ ] `BuyoutStream` exige `!pause_protocol`, **`Finite(ub)` con `ub <= min(deadline, schedule.end_time)`** (bloquea sniping post-vencimiento con `lb` retroactivo), paga `seller_net` a `beneficiary_address` y `fee` a `params.fee_collector` en `(ask_policy, ask_name)` con `InlineDatum(own_ref)`, y actualiza `(new_beneficiary, new_beneficiary_stake)`.
 - [ ] `MutualEarlySettle` exige `!pause_protocol`, `!revocable`, `locker != beneficiary`, **único input del script en la transacción (`only_script_in.output_reference == own_ref`)**, doble autorización `locker` + `beneficiary`, y liquida `seller_net` + `fee` **en el mismo activo del stream** con `settle_amount <= locked_qty` (cierra el bypass de `settle_lovelace = 5 ADA` sobre streams de tokens).
+- [ ] `MutualEarlySettle` garantiza además el ahorro del locker: si `savings = locked_qty - settle_amount > 0`, el locker debe recibir al menos `savings` unidades del activo en salidas con credencial de pago igual a `datum.schedule.locker`, `InlineDatum(own_ref)` y sin reference script; si el locker es también el colector se resta `fee` antes de comparar. Con `savings == 0` no se exige salida (VF-26; verificación de la dirección completa en el cliente, VF-29/VF-30).
 
 ---
 
@@ -524,6 +525,7 @@ Desplegar la versión final candidata a producción en Cardano Preprod (incluyen
 - [ ] Se despliegan en Preprod: `Settings` (con Multisig y `applyDelay`), el UTxO **CIP-33 Reference Script** de `stream.spend`, y una `SmartWalletTreasury` con las 3 reglas activas; todos los parámetros, hashes y `txHash` quedan grabados en `deployments/preprod.json`.
 - [ ] `off-chain/src/deployment.test.ts` recompila/verifica offline que el hash del blueprint `stream.spend`, las políticas de `Settings` y los scripts de `SmartWalletTreasury` coinciden bit a bit con `deployments/preprod.json` (y `deployments/mainnet.json` una vez poblado).
 - [ ] `docs/deployment.md` documenta la tabla completa de transacciones verificadas en Preprod, costos reales medidos en ExUnits/ADA (con CIP-33) y el procedimiento exacto de despliegue repetible.
+- [ ] El redespliegue usa el hash nuevo de `stream.spend` `12d05dba…` (`12d05dbae5c4385ac44166e761c5888ac4edd5e6695172a95a412353`, 9 096 bytes); el despliegue público actual sigue con el esquema anterior hasta LV-21.
 
 ---
 

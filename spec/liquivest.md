@@ -4,6 +4,8 @@ LiquiVest is a non-custodial Cardano Plutus V3 protocol for programmable treasur
 
 This document is the normative formal specification for `stream.spend` (`on-chain/validators/liquivest.ak`) and `ProtocolSettings` (`on-chain/lib/protocol_settings.ak`). Every on-chain validator rule, off-chain transaction builder, unit test (`C*` / `R*`), and property-based fuzzer (`P*`) traces directly to the identifiers defined here.
 
+**Current `HEAD` verification figures:** `aiken check` reports **107 tests** (13 fuzz properties); `aiken check --max-success 1000` reports **13 094 checks**, 0 errors; the compiled `stream.spend` hash is `12d05dbae5c4385ac44166e761c5888ac4edd5e6695172a95a412353` and its size is **9 096 bytes**.
+
 ---
 
 ## 1. Executive Summary
@@ -71,6 +73,8 @@ Operational mitigations (required for Mainnet):
 - `Settings` authority MUST be a native-script multisig credential, not a single key, and Mainnet `applyDelay >= 86_400_000` ms (24 h) timelock — enforced by the off-chain guards in `launchSettings` and `launchWalletConfigSettings`.
 - Before proposing or applying any update, verify the exact `Settings` script hash recorded in `deployments/mainnet.json`, and validate the proposed `ProtocolSettings` values off-chain (`0 <= buyout_fee_bps <= 500`, `max_validity_ms >= 60_000`, valid `fee_collector` address) before submitting the proposal.
 - Because the timelock gives a 24 h window, a malformed proposal can be detected and cancelled before it becomes `current`.
+
+**Resuelto: garantía on-chain del ahorro del locker más verificación de datos independientes en el cliente (VF-29, VF-30).**
 
 ### 3.2 `BuyoutTerms` & `StreamDatum` (Inline UTxO Datum)
 
@@ -436,7 +440,9 @@ Every spend first asserts:
   - Verify tagged payouts in **`(asset.policy, asset.name)`** with `InlineDatum(own_ref)`:
     - `ben_addr = beneficiary_address(datum.schedule.beneficiary, datum.beneficiary_stake)` receives `>= seller_net` (or `>= seller_net + fee` if `ben_addr == params.fee_collector`).
     - `params.fee_collector` receives `>= fee` when `fee > 0` and `ben_addr != params.fee_collector`.
-  - The stream UTxO is consumed and closed (no continuing output required); the remaining `locked_qty - settle_amount` (and any excess companion ADA) returns to `locker` via transaction balancing.
+  - **Locker Savings Guarantee (VF-26):** let `savings = locked_qty - settle_amount`. If `savings > 0`, the locker MUST receive at least `savings` units of `(asset.policy, asset.name)` in outputs that simultaneously: (1) have a `payment_credential` equal to `datum.schedule.locker`; (2) carry `InlineDatum(own_ref)` — the stream `OutputReference`, the same tag used for the beneficiary and fee payouts; and (3) have `reference_script == None`. If `params.fee_collector.payment_credential == datum.schedule.locker`, `fee` is subtracted from the amount received by the locker before comparing it with `savings`. If `savings == 0`, no locker output is required.
+  - The stream UTxO is consumed and closed (no continuing output required).
+  - **Limits (documented, not resolved on-chain):** the validator fixes only the locker's *payment credential* — the datum does not store its stake key — so the exact full-address check stays client-side in `verifySettlementTx`; and a Plutus-script locker must be able to spend an output carrying `InlineDatum(own_ref)` (key or native-script lockers, such as `SmartWalletTreasury`, are unaffected).
 
 ---
 
@@ -468,10 +474,13 @@ Every spend first asserts:
 | **T7 — Clock-Skew Underpayment on `Revoke`** | Locker submits `Revoke` with `[lb, ub]` spanning several weeks? No — if `Revoke` used `lb`, locker could set `lb` days in the past to pay `0` vesting. | `Revoke` computes vesting at `Finite(ub)` (so widening `ub` into the future *increases* payout to the beneficiary) and still bounds `ub - lb <= max_validity_ms`. |
 | **T8 — Admin Key Compromise / Malicious Settings** | Compromised admin attempts to freeze user claims via `pause_protocol = True`, hike `buyout_fee_bps` to `100%`, or brick `Revoke` with `max_validity_ms = 0`. | Core redeemers ignore `pause_protocol` (and 6 don't read `Settings` at all). `protocol_settings.read` makes the operations that depend on `Settings` fail when values are out of range (`0 <= buyout_fee_bps <= 500`, `max_validity_ms >= 60_000`); it does not prevent such a proposal from being applied (see §3.1.1). Mainnet `Settings` enforces Multisig + `>= 24h` `applyDelay`. |
 | **T9 — Same-Instance Batch Claim Merge Attack** | Two identical stream UTxOs (`address` and `datum` equal) are claimed together and merged into 1 continuation holding only `1x` the unvested remainder instead of `2x`. | Partial `Claim` counts `k` matching inputs and requires `>= k` distinct matching continuations, each independently holding the full unvested remainder. |
+| **T10 — Unlocked Locker Discount Savings** | A settlement builder omits the locker's discounted remainder (or pays it to another credential, with a different tag, or with a reference script) and keeps the savings as implicit transaction change. | `MutualEarlySettle` requires tagged, reference-script-free outputs to `datum.schedule.locker` covering `savings = locked_qty - settle_amount` (net of `fee` when the locker is also the fee collector); `verifySettlementTx` checks the exact full address before co-signing. |
+
+**Resuelto: garantía on-chain del ahorro del locker más verificación de datos independientes en el cliente (VF-29, VF-30).**
 
 ---
 
-## 8. Traceable Completeness Conditions (`C1`–`C30`)
+## 8. Traceable Completeness Conditions (`C1`–`C31`)
 
 Every condition below represents a valid transaction or configuration that **must** succeed in unit and integration tests (`LV-06` / `LV-12`):
 
@@ -506,9 +515,15 @@ Every condition below represents a valid transaction or configuration that **mus
 - **`C29` (Partial `Claim` Followed by `Revoke` or `MutualEarlySettle`)**: After a beneficiary partially claims `40%` of a stream, a subsequent `Revoke` (at `60%` vested) pushes only the incremental `20%` owed, or a subsequent `MutualEarlySettle` (after `ConfirmStream`) settles up to the remaining `60%` `locked_qty`.
 - **`C30` (CIP-33 Reference Script Spend Execution)**: Spending a stream UTxO that carries `reference_script == None` by referencing an external CIP-33 UTxO publishing `stream.spend` succeeds identically across all 10 redeemers without attaching script bytes inline.
 
+> **Test-ID note:** `C29` and `C30` above trace to pre-existing tests in `claim_revoke.test.ak`. The on-chain locker-savings suite in `market_settle.test.ak` reuses the labels `C29`–`C31`; the entries below name their exact test functions to keep the trace unambiguous.
+
+- **`C29` (`c29_mutual_early_settle_zero_savings_needs_no_locker_output`)**: Settling for the full locked amount leaves no savings, so no locker output is required.
+- **`C30` (`c30_mutual_early_settle_savings_split_across_outputs`)**: Locker savings may be split across several tagged outputs to the locker credential.
+- **`C31` (`c31_mutual_early_settle_locker_is_collector_merged_output`)**: Locker is also the fee collector: one merged output holding fee + savings is accepted.
+
 ---
 
-## 9. Traceable Adversarial Rejection Conditions (`R1`–`R37`)
+## 9. Traceable Adversarial Rejection Conditions (`R1`–`R44`)
 
 Every condition below represents a malformed or malicious transaction that **must** fail on-chain validation (`LV-06` / `LV-12`):
 
@@ -549,10 +564,17 @@ Every condition below represents a malformed or malicious transaction that **mus
 - **`R35` (Removed Legacy Redeemers Rejected)**: Any CBOR redeemer tag outside `Constr 0..9` (such as legacy `Constr 10` / `Constr 11` from the retired 12-redeemer ABI) fails Plutus V3 `StreamRedeemer` deserialization immediately.
 - **`R36` (`SplitStream` Zero-`min_a` Foreign Token Substitution)**: When splitting a small remaining token balance where `min_a == 0` (e.g., `in_qty = 5`, `split_bps = 1_000`), injecting a foreign spam token into `out_a` fails because both children must satisfy `is_clean_single_asset_value(out_x.value, asset)`.
 - **`R37` (Payout `reference_script` & Token-Spam Griefing)**: Any push payout output in `Cancel`, `Revoke`, `BuyoutStream`, or `MutualEarlySettle` carrying `reference_script != None` or any extraneous token beyond ADA and the paid `(policy, name)` is ignored by `paid_to_address`, causing validation to fail.
+- **`R38` (MutualEarlySettle without any locker savings output fails)**: `MutualEarlySettle` fails when `savings > 0` but no locker-credential output is tagged with `own_ref`.
+- **`R39` (MutualEarlySettle with locker savings short by one lovelace fails)**: `MutualEarlySettle` fails when the tagged locker outputs deliver `savings - 1` of the stream asset.
+- **`R40` (MutualEarlySettle with savings sent to a credential that is not the locker fails)**: `MutualEarlySettle` fails when the savings are paid to a different payment credential.
+- **`R41` (MutualEarlySettle with a locker output tagged for a different stream ref fails)**: `MutualEarlySettle` fails when a locker-credential output carries an `InlineDatum` different from `own_ref`.
+- **`R42` (MutualEarlySettle with a reference script attached to the locker output fails)**: `MutualEarlySettle` fails when the tagged locker savings output carries `reference_script != None`.
+- **`R43` (When the locker is also the fee collector, the fee output alone is not counted as savings)**: `MutualEarlySettle` fails when the fee-collector/locker receives only `fee` and the `savings` remainder is omitted.
+- **`R44` (On a USDM stream, savings paid in ADA instead of USDM fail)**: `MutualEarlySettle` fails when locker savings are paid in the wrong asset for a native-token stream.
 
 ---
 
-## 10. Property-Based Fuzzing Properties (`P1`–`P10`)
+## 10. Property-Based Fuzzing Properties (`P1`–`P11`)
 
 Implemented with `aiken-lang/fuzz` (`v3.0.0`) over 1,000+ generated cases per property (`aiken check --max-success 1000` in `LV-06`):
 
@@ -584,3 +606,5 @@ Implemented with `aiken-lang/fuzz` (`v3.0.0`) over 1,000+ generated cases per pr
   For all generated ADA and native-token streams, `fee_bps in [0, 500]`, and valid `settle_amount <= locked_qty`, a properly balanced `MutualEarlySettle` transaction succeeds, whereas subtracting `1` unit from either `seller_net` or `fee` (or adding a second script input) fails 100% of the time.
 - **`P10` (Core Non-Custodial Pause Immunity over Fuzzed Transactions)**:
   For all generated valid `Claim`, `Cancel`, `Revoke`, `ConfirmStream`, `CancelBuyout`, `TransferBeneficiary`, and `SplitStream` transactions, toggling `pause_protocol` between `False` and `True` (or omitting `Settings` on the 6 Settings-free redeemers) never changes validation from `True` to `False`.
+- **`P11` (reject): Paying the locker one unit less than the unclaimed remainder always fails**:
+  For all generated `MutualEarlySettle` cases, delivering `savings - 1` to the tagged locker outputs is rejected.
