@@ -208,7 +208,7 @@ export function StreamsTab({
           throw new Error(
             tr(
               "Could not verify the transaction against chain data. Not signing. Retry.",
-              "No se pudo verificar la transacci?n con datos de la cadena. No se firm?. Reintenta.",
+              "No se pudo verificar la transacción con datos de la cadena. No se firmó. Reintenta.",
             ),
           );
         }

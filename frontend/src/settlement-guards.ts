@@ -1,4 +1,4 @@
-﻿import type { BrowserWallet } from "@meshsdk/core";
+import type { BrowserWallet } from "@meshsdk/core";
 import { cst } from "@meshsdk/core";
 
 /**
