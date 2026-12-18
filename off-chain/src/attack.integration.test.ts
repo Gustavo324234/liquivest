@@ -40,9 +40,11 @@ import { chainTime, launchSettings, ProtocolSettings } from "./settings.js";
 //   1. Omitting protocol fee in `MutualEarlySettle` on a `tUSDM` stream.
 //   2. Executing `BuyoutStream` after `end_time` with a retroactive `lb`.
 //   3. Paying `Revoke` owed amount to a foreign stake key.
-// Finally submits an honest control transaction built the exact same way
-// (fixed budget, no evaluator) to prove the budget is sufficient and every
-// refusal was the Plutus V3 validator's verdict.
+//   4. Omitting the tagged locker savings output in `MutualEarlySettle` and
+//      keeping the remainder in the builder's change.
+// Honest control transactions are built the exact same way (fixed budget, no
+// evaluator) to prove the budget is sufficient and every refusal was the
+// Plutus V3 validator's verdict.
 
 for (const path of ["../.env", ".env.local", ".env"]) {
   if (existsSync(path)) loadDotenv({ path, override: false });
@@ -116,7 +118,7 @@ async function makeFundedWallet(
 
 describe.skipIf(!canRun)("LiquiVest Node Attack Tests (Yaci DevKit, LV-12)", () => {
   it(
-    "the node rejects all 3 forged attacks (no local evaluator) and accepts the honest control tx",
+    "the node rejects all 4 forged attacks (no local evaluator) and accepts the honest control txs",
     async () => {
       const provider = new YaciProvider(indexerUrl, adminUrl);
       const network = await resolveNetwork(
@@ -291,13 +293,14 @@ describe.skipIf(!canRun)("LiquiVest Node Attack Tests (Yaci DevKit, LV-12)", () 
               datum: { type: "inline", data: honestOwnRef },
             }),
             // Locker discount savings (5_000 locked - 4_000 settled = 1_000 tUSDM),
-            // returned to the locker's exact address with no datum.
+            // returned to the locker's exact address with the stream OutputReference.
             output({
               address: treasury.address,
               value: [
                 { unit: "lovelace", quantity: MIN_FEE_UTXO_LOVELACE.toString() },
                 { unit: honestTokenUnit, quantity: (5_000n - honestSettleAmount).toString() },
               ],
+              datum: { type: "inline", data: honestOwnRef },
             }),
           ]),
           budget,
@@ -305,6 +308,76 @@ describe.skipIf(!canRun)("LiquiVest Node Attack Tests (Yaci DevKit, LV-12)", () 
         { payer: treasury.wallet },
       );
       await send(honestControl1, treasury.address, [treasury.wallet, contractor.wallet]);
+
+      // ---- Attack 4: omit tagged locker savings and keep the remainder ----
+      // Preceded by honest control 1 above with the same fixed-budget format.
+      const savingsAttackMinted = honestMinted; // 10_000 minted; 5_000 left after honest control 1.
+      const nowSavingsAttack = await chainTime(provider);
+      const savingsAttackCreateHash = await send(
+        treasuryContract.createStream({
+          beneficiaryAddress: contractor.address,
+          asset: {
+            policyId: savingsAttackMinted.policyId,
+            assetName: savingsAttackMinted.assetNameHex,
+            quantity: 5_000n,
+          },
+          startTimeMs: nowSavingsAttack - 5_000,
+          endTimeMs: nowSavingsAttack + 120_000,
+          revocable: false,
+          preserveCallerStake: true,
+        }),
+        treasury.address,
+      );
+      const savingsAttackStream = (
+        await treasuryContract.fetchStreams(treasuryStake || undefined)
+      ).find((s) => s.utxo.input.txHash === savingsAttackCreateHash)!;
+      expect(savingsAttackStream).toBeDefined();
+
+      const savingsAttackAmount = 4_000n;
+      const { fee: savingsAttackFee, sellerNet: savingsAttackNet } = computeFeeSplit(
+        savingsAttackAmount,
+        false,
+        30,
+      );
+      const savingsAttackOwnRef = mOutputReference(
+        savingsAttackStream.utxo.input.txHash,
+        savingsAttackStream.utxo.input.outputIndex,
+      );
+      const savingsAttackFrom = slotStart(unevaluated, await chainTime(provider));
+
+      // Forged tx: pays sellerNet and fee, but OMITS the tagged savings output.
+      // The 1_000 tUSDM remainder stays in the payer's implicit change output.
+      await expectNodeRejects(
+        [
+          referenceInput({ utxo: settingsUtxo }),
+          spend.plutus({
+            utxo: savingsAttackStream.utxo,
+            script: { code: treasuryContract.streamScript, version: "V3" },
+            redeemer: { data: streamRedeemer.mutualEarlySettle(savingsAttackAmount) },
+          }),
+          guard.pubKey({ keyHash: treasuryPkh }),
+          guard.pubKey({ keyHash: contractorPkh }),
+          validity({ from: savingsAttackFrom, until: savingsAttackFrom + 60_000 }),
+          output({
+            address: contractor.address,
+            value: [
+              { unit: "lovelace", quantity: MIN_FEE_UTXO_LOVELACE.toString() },
+              { unit: honestTokenUnit, quantity: savingsAttackNet.toString() },
+            ],
+            datum: { type: "inline", data: savingsAttackOwnRef },
+          }),
+          output({
+            address: treasury.address,
+            value: [
+              { unit: "lovelace", quantity: MIN_FEE_UTXO_LOVELACE.toString() },
+              { unit: honestTokenUnit, quantity: savingsAttackFee.toString() },
+            ],
+            datum: { type: "inline", data: savingsAttackOwnRef },
+          }),
+        ],
+        treasury.wallet,
+        [treasury.wallet, contractor.wallet],
+      );
 
       // ---- Attack 1: Omit protocol fee in MutualEarlySettle of tUSDM ----
       const minted = await treasuryContract.mintDemoToken({
