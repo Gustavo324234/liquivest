@@ -44,16 +44,25 @@ export function FactoringMarketTab({
 
   const listings = useMemo(() => {
     const active = streams
-      .filter((s) => s.datum.buyoutAsk !== null && nowMs < s.datum.schedule.endTime && isStreamFullySolvent(s, nowMs))
+      .filter(
+        (s) =>
+          s.datum.buyout !== null &&
+          (s.datum.buyout.deadline === null || nowMs <= s.datum.buyout.deadline) &&
+          nowMs < s.datum.schedule.endTime &&
+          isStreamFullySolvent(s, nowMs),
+      )
       .map((s) => {
-        const ask = s.datum.buyoutAsk!;
-        const y = calcImpliedYield({
-          remainingLovelace: s.lovelace,
-          askLovelace: ask,
-          endTimeMs: s.datum.schedule.endTime,
-          nowMs,
-        });
-        return { stream: s, ask, ...y };
+        const ask = s.datum.buyout!.askAmount;
+        const isAdaAsk = s.datum.buyout!.askPolicy === "" && s.datum.buyout!.askName === "";
+        const y = isAdaAsk
+          ? calcImpliedYield({
+              remainingLovelace: s.lovelace,
+              askLovelace: ask,
+              endTimeMs: s.datum.schedule.endTime,
+              nowMs,
+            })
+          : { discountPct: 0, netProfitLovelace: 0n, roiPct: 0, impliedAprPct: 0, netSpreadAprPct: 0, daysRemaining: Math.max(0.01, (s.datum.schedule.endTime - nowMs) / 86_400_000) };
+        return { stream: s, ask, isAdaAsk, ...y };
       });
     active.sort((a, b) =>
       sortBy === "apy" ? b.impliedAprPct - a.impliedAprPct : b.discountPct - a.discountPct,
@@ -124,7 +133,9 @@ export function FactoringMarketTab({
                 const nativeAssets = streamNativeAssets(s);
                 const isMine = Boolean(pkh && s.datum.schedule.beneficiary.hash === pkh);
                 const expired =
-                  s.datum.buyoutDeadline !== null && nowMs > s.datum.buyoutDeadline;
+                  s.datum.buyout !== null &&
+                  s.datum.buyout.deadline !== null &&
+                  nowMs > s.datum.buyout.deadline;
 
                 return (
                   <tr key={key}>
@@ -151,19 +162,16 @@ export function FactoringMarketTab({
                       ))}
                     </td>
                     <td className="mono" style={{ fontWeight: 700 }}>
-                      {fmtAda(ask)} ADA
+                      {item.isAdaAsk ? <>{fmtAda(ask)} ADA</> : <>{ask.toString()} {(() => { const a = (s.datum.buyout!.askPolicy + s.datum.buyout!.askName); return a ? (s.datum.buyout!.askName ? (()=>{ try { return Buffer.from(s.datum.buyout!.askName, "hex").toString("utf8").replace(/[^\x20-\x7E]/g, "") || (s.datum.buyout!.askPolicy.slice(0,8)+"..."); } catch { return s.datum.buyout!.askPolicy.slice(0,8)+"..."; } })() : s.datum.buyout!.askPolicy.slice(0,8)+"...") : "token"; })()}</>}
                     </td>
                     <td>
-                      <span className="lv-pill lv-pill-indigo">{discountPct.toFixed(1)}%</span>
+                      {item.isAdaAsk ? <span className="lv-pill lv-pill-indigo">{discountPct.toFixed(1)}%</span> : <span className="lv-pill">?</span>}
                     </td>
                     <td className="mono" style={{ color: netProfitLovelace >= 0n ? "#34d399" : "#fda4af", fontWeight: 700 }}>
-                      {netProfitLovelace >= 0n ? "+" : ""}
-                      {fmtAda(netProfitLovelace)} ADA
+                      {item.isAdaAsk ? <>{netProfitLovelace >= 0n ? "+" : ""}{fmtAda(netProfitLovelace)} ADA</> : <span style={{ color: "var(--text-muted)" }}>?</span>}
                     </td>
                     <td>
-                      <span className="lv-pill lv-pill-emerald mono">
-                        {impliedAprPct.toFixed(1)}% APR
-                      </span>
+                      {item.isAdaAsk ? <span className="lv-pill lv-pill-emerald mono">{impliedAprPct.toFixed(1)}% APR</span> : <span className="lv-pill">{tr("Token ask", "Pago en token")}</span>}
                     </td>
                     <td>{fmtRelative(s.datum.schedule.endTime, nowMs)}</td>
                     <td style={{ textAlign: "right" }}>
@@ -191,7 +199,7 @@ export function FactoringMarketTab({
 
       {/* Confirmation Modal (zero window.prompt) */}
       {selected && contract && (() => {
-        const ask = selected.datum.buyoutAsk!;
+        const ask = selected.datum.buyout!.askAmount;
         const split = computeBuyoutSplit(ask, buyoutFeeBps);
         const y = calcImpliedYield({
           remainingLovelace: selected.lovelace,

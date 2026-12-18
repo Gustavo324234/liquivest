@@ -541,3 +541,34 @@ Puesta en producción de la infraestructura en el VPS, cierre de revisión adver
 - [ ] Configuración lista y verificada en `deploy/` para Nginx (TLS, headers de seguridad, rate-limiting por IP en `/api/*`, servicio de estáticos de `frontend/dist`) y `systemd` para `liquivest-server` con backup diario automatizado de SQLite (`sqlite3 .backup`).
 - [ ] Revisión adversarial independiente completada sobre `on-chain/` y `verify-settlement.ts` sin hallazgos críticos/altos abiertos, más paquete de auditoría (`docs/audit-package.md`) preparado con spec `I/C/R/P`, hashes de commit y reproducción determinista.
 - [ ] Ceremonia en **Cardano Mainnet**: despliegue de `Settings` controlado por Multisig N-de-M con `applyDelay >= 86_400_000` (24–72h) y `fee_collector` Multisig, publicación del UTxO CIP-33 Reference Script de `stream.spend`, registro en `deployments/mainnet.json` verificado por `deployment.test.ts`, y smoke test real en Mainnet (`CreateStream` -> `Claim`).
+
+---
+
+## Estado de implementacion (actualizado 2026-12-17, sesion frontend)
+
+> Nota: esta seccion documenta cambios hechos en esta sesion. No se toco on-chain/ ni el ABI.
+
+### LV-17 (parcial / en arbol, sin commit)
+- Alineacion frontend al ABI/off-chain actual (drift corregido, cd frontend && npx tsc --noEmit pasa):
+  - rontend/src/utils.ts, rontend/src/components/FactoringMarketTab.tsx: uyoutAsk -> uyout: BuyoutTerms (skAmount, skPolicy/askName, deadline), filtros de solvencia/deadline actualizados.
+  - rontend/src/components/StreamsTab.tsx: eliminado Top-Up (ya no existe en contrato); listForBuyout usa firma plana actual; 	ransferBeneficiary envia 
+ewBeneficiaryStake; mutualEarlySettle envia lockerAddress + settleAmount.
+  - rontend/src/components/CreateStreamTab.tsx: usa sset (singular) en vez de ssets.
+  - rontend/src/components/SmartWalletTab.tsx: adaptado a SmartWalletTreasury actual (liquivestScriptHash/liquivestStreamAddress/maxFeeLovelace, mintWalletToken(seed), firmas vigentes). Requiere configurar address/hash del stream destino para construir la boveda.
+- Ya presente/confirmado en codigo LV-17: selector explicito Mainnet/Preprod Sandbox + banner + bloqueo build/firma por mismatch de red (rontend/src/App.tsx); provider solo por proxy backend (rontend/src/provider.ts, /api/provider/:network, /api/streams/:network); sin VITE_*_API_KEY (rontend/.env.example); filtro de UTxOs gastados/colateral vivo (rontend/src/live-utxos.ts); proxy /api en rontend/vite.config.ts.
+- Pendiente: smoke manual E2E en Preprod/Mainnet selector + validacion UX completa.
+
+### LV-18 (parcial / en arbol, sin commit)
+- Nuevo rontend/src/settlements.ts: cliente de handoff /api/settlements/:network con firma CIP-8 canonica (uildSignedRequest de liquivest-off-chain, browser-safe) + firma CIP-30 wallet.signData(messageHex, address). Envia headers x-liquivest-signature, x-liquivest-key, x-liquivest-message-hex. Acciones: request/offer/complete/cancel/get.
+- rontend/src/components/StreamsTab.tsx: drawer de MutualEarlySettle convertido a flujo real de 2 pasos (estado por stream):
+  1. Locker solicita settlement firmado (servidor valida party/stream/monto/locker).
+  2. Contraparte construye tx (contract.mutualEarlySettle), firma parcialmente en wallet (signTx, partial) y oferta; el servidor verifica la tx (erifySettlementTx) antes de guardarla.
+  3. Locker obtiene oferta, ejecuta verificacion local de seguridad (erifySettlementTx con eeCollectorAddress/uyoutFeeBps de settings; si falla por resolucion de cadena no disponible advierte y continua porque el servidor ya verifico, pero bloquea en fallos reales), co-firma, envia (submitTx) y marca complete (el servidor exige tx id igual al ofrecido). Cancelacion disponible para ambas partes.
+- rontend/src/App.tsx: pasa wallet, provider, piBase, eeCollectorAddress, onStatus a StreamsTab.
+- Orderbook multi-asset (base): rontend/src/components/FactoringMarketTab.tsx muestra listados con ask en token (etiqueta de token) y no fabrica APR/descuento para asks no-ADA; asks ADA mantienen APR/descuento/ganancia.
+- Pendiente LV-18: smoke E2E real en Preprod con 2 wallets (comportamiento de signTx parcial varia por wallet), UX de revision detallada de tx ofrecida (mostrar desglose completo antes de co-firmar), y soporte multisig completo en UI (el contrato lo contempla; handoff actual autentica por key hash CIP-8).
+
+### Verificacion ejecutada
+- cd frontend && npx tsc --noEmit ?
+- cd server && npx vitest run ? (10 archivos, 84 tests) � ejecutado en esta sesion.
+- cd off-chain && npm test ? (64 passed, 3 skipped) � ejecutado antes en esta sesion (sin cambios off-chain posteriores).

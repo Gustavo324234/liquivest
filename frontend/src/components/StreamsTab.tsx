@@ -1,10 +1,24 @@
 import { useState } from "react";
 import { deserializeAddress } from "@meshsdk/core";
+import type { BrowserWallet, UTxO } from "@meshsdk/core";
 import {
   computeBuyoutSplit,
+  verifySettlementTx,
   type DecodedStream,
+  type GiftCardProvider,
   type LiquiVestContract,
+  type OutRef,
 } from "liquivest-off-chain";
+import {
+  apiBaseDefault,
+  cancelSettlement,
+  completeSettlement,
+  getSettlement,
+  offerSettlement,
+  requestSettlement,
+  streamRefKey,
+  type SettlementRow,
+} from "../settlements.ts";
 import type { Lang } from "../i18n.tsx";
 import {
   calcImpliedYield,
@@ -21,7 +35,7 @@ import {
 
 type StreamFilter = "all" | "beneficiary" | "payer";
 type ActiveDrawer =
-  | { key: string; mode: "split" | "list" | "revoke" | "topup" | "transfer" | "settle" }
+  | { key: string; mode: "split" | "list" | "revoke" | "transfer" | "settle" }
   | null;
 
 type Props = {
@@ -31,12 +45,17 @@ type Props = {
   streams: DecodedStream[];
   pkh: string;
   address: string;
+  wallet: BrowserWallet | null;
+  provider: GiftCardProvider | null;
+  apiBase: string;
   walletConnected: boolean;
   buyoutFeeBps: number;
+  feeCollectorAddress: string;
   nowMs: number;
   busy: boolean;
   onRefresh: () => void;
   onExecuteTx: (label: string, buildFn: () => Promise<unknown>) => Promise<void>;
+  onStatus?: (msg: string, kind?: "ok" | "error" | "info") => void;
 };
 
 export function StreamsTab({
@@ -46,12 +65,17 @@ export function StreamsTab({
   streams,
   pkh,
   address,
+  wallet,
+  provider,
+  apiBase,
   walletConnected,
   buyoutFeeBps,
+  feeCollectorAddress,
   nowMs,
   busy,
   onRefresh,
   onExecuteTx,
+  onStatus,
 }: Props) {
   const tr = (en: string, es: string) => (lang === "es" ? es : en);
   const [filter, setFilter] = useState<StreamFilter>("all");
@@ -61,9 +85,173 @@ export function StreamsTab({
   const [splitPct, setSplitPct] = useState(25);
   const [askAda, setAskAda] = useState("10");
   const [deadlineHrs, setDeadlineHrs] = useState("48");
-  const [topupAda, setTopupAda] = useState("10");
+ 
   const [transferAddr, setTransferAddr] = useState("");
   const [settleAda, setSettleAda] = useState("10");
+
+  const [settleBusy, setSettleBusy] = useState<string | null>(null);
+  const [settlements, setSettlements] = useState<Record<string, SettlementRow>>({});
+
+  const settlementFor = (stream: DecodedStream) =>
+    settlements[streamRefKey(stream.utxo.input.txHash, stream.utxo.input.outputIndex)] || null;
+
+  const upsertSettlement = (row: SettlementRow) => {
+    const key = streamRefKey(row.streamRef.txHash, row.streamRef.outputIndex);
+    setSettlements((prev) => ({ ...prev, [key]: row }));
+  };
+
+  const settleLovOf = (_s: DecodedStream) => BigInt(Math.round((Number(settleAda) || 0) * 1_000_000));
+
+  const doRequestSettlement = async (s: DecodedStream) => {
+    if (!wallet) throw new Error("Connect wallet first");
+    const key = streamRefKey(s.utxo.input.txHash, s.utxo.input.outputIndex);
+    setSettleBusy(key);
+    try {
+      const row = await requestSettlement({
+        apiBase: apiBase || apiBaseDefault(),
+        network,
+        wallet,
+        address,
+        streamRef: { txHash: s.utxo.input.txHash, outputIndex: s.utxo.input.outputIndex },
+        settleAmount: settleLovOf(s).toString(),
+        lockerAddress: address,
+      });
+      upsertSettlement(row);
+      onStatus?.(tr("Settlement request created (server-verified). Counterparty can now build/sign the offer.", "Solicitud de liquidaci?n creada (verificada por servidor). La contraparte ya puede construir/firmar la oferta."), "ok");
+    } catch (e) {
+      onStatus?.(e instanceof Error ? e.message : String(e), "error");
+    } finally {
+      setSettleBusy(null);
+    }
+  };
+
+  const doOfferSettlement = async (s: DecodedStream) => {
+    if (!wallet || !contract) throw new Error("Connect wallet first");
+    const key = streamRefKey(s.utxo.input.txHash, s.utxo.input.outputIndex);
+    const current = settlementFor(s);
+    if (!current) throw new Error("No settlement request found for this stream");
+    setSettleBusy(key);
+    try {
+      onStatus?.(tr("Building settlement tx...", "Construyendo tx de liquidaci?n..."), "info");
+      const unsigned = await contract.mutualEarlySettle({
+        streamUtxo: s.utxo,
+        settleAmount: BigInt(current.settleAmount),
+        lockerAddress: current.lockerAddress,
+      });
+      const unsignedCbor = unsigned.tx;
+      onStatus?.(tr("Sign the settlement tx in your wallet (offer step, partial sign)...", "Firma la tx de liquidaci?n en tu wallet (paso oferta, firma parcial)..."), "info");
+      const signedCbor = await (wallet as any).signTx(unsignedCbor, true);
+      const row = await offerSettlement({
+        apiBase: apiBase || apiBaseDefault(),
+        network,
+        wallet,
+        address,
+        settlementId: current.id,
+        txCbor: signedCbor,
+        lockerAddress: current.lockerAddress,
+      });
+      upsertSettlement(row);
+      onStatus?.(tr("Offer submitted and verified by server. Counterparty can co-sign.", "Oferta enviada y verificada por el servidor. La contraparte puede co-firmar."), "ok");
+    } catch (e) {
+      onStatus?.(e instanceof Error ? e.message : String(e), "error");
+    } finally {
+      setSettleBusy(null);
+    }
+  };
+
+  const doCoSignAndComplete = async (s: DecodedStream) => {
+    if (!wallet) throw new Error("Connect wallet first");
+    const key = streamRefKey(s.utxo.input.txHash, s.utxo.input.outputIndex);
+    const current = settlementFor(s);
+    if (!current?.txCbor) throw new Error("No offered txCbor to co-sign");
+    setSettleBusy(key);
+    try {
+      const fresh = await getSettlement({ apiBase: apiBase || apiBaseDefault(), network, settlementId: current.id });
+      upsertSettlement(fresh);
+      if (!fresh.txCbor) throw new Error("Offer has no txCbor");
+
+      // Local safety gate (defense in depth): verify the offered tx before co-signing.
+      if (feeCollectorAddress) {
+        onStatus?.(tr("Verifying offered tx locally...", "Verificando tx ofrecida localmente..."), "info");
+        const cosignerRole = pkh === s.datum.schedule.locker.hash ? "locker" : "beneficiary";
+        try {
+          await verifySettlementTx({
+            txCbor: fresh.txCbor,
+            streamUtxo: s.utxo as any,
+            settleAmount: BigInt(fresh.settleAmount),
+            feeCollectorAddress,
+            buyoutFeeBps,
+            cosignerRole,
+            networkId: network === "mainnet" ? 1 : 0,
+            lockerAddress: fresh.lockerAddress,
+            resolve: async (refs) => {
+              if (!provider) throw new Error("Provider not ready");
+              const uniq = new Map(refs.map((r) => [`${r.txHash}#${r.outputIndex}`, r]));
+              const out: any[] = [];
+              for (const ref of uniq.values()) {
+                const utxos: UTxO[] = await (provider as any).fetchUTxOs(ref.txHash);
+                const match = utxos.find((u) => u.input.txHash === ref.txHash && u.input.outputIndex === ref.outputIndex);
+                if (!match) throw new Error(`UTxO not found on chain: ${ref.txHash}#${ref.outputIndex}`);
+                out.push({ input: { txHash: ref.txHash, outputIndex: ref.outputIndex }, output: match.output });
+              }
+              return out;
+            },
+          });
+        } catch (e: any) {
+          // Block on real verification failures; only warn if chain resolution was unavailable.
+          if (e && e.name === "SettlementVerificationError" && e.unavailable) {
+            console.warn("Local settlement verify unavailable; relying on server verification:", e);
+            onStatus?.(tr("Local verify unavailable (server already verified). Proceeding to co-sign...", "Verificaci?n local no disponible (servidor ya verific?). Continuando a co-firmar..."), "info");
+          } else {
+            throw e;
+          }
+        }
+      }
+
+      onStatus?.(tr("Co-signing the server-verified settlement tx...", "Co-firmando la tx de liquidaci?n verificada por el servidor..."), "info");
+      const signedCbor = await (wallet as any).signTx(fresh.txCbor, true);
+      onStatus?.(tr("Submitting settlement tx...", "Enviando tx de liquidaci?n..."), "info");
+      const txHash = await (wallet as any).submitTx(signedCbor);
+      const row = await completeSettlement({
+        apiBase: apiBase || apiBaseDefault(),
+        network,
+        wallet,
+        address,
+        settlementId: fresh.id,
+        txCbor: signedCbor,
+      });
+      upsertSettlement(row);
+      onStatus?.(tr(`Settlement submitted: ${txHash}`, `Liquidaci?n enviada: ${txHash}`), "ok");
+      onRefresh();
+    } catch (e) {
+      onStatus?.(e instanceof Error ? e.message : String(e), "error");
+    } finally {
+      setSettleBusy(null);
+    }
+  };
+
+  const doCancelSettlement = async (s: DecodedStream) => {
+    if (!wallet) throw new Error("Connect wallet first");
+    const key = streamRefKey(s.utxo.input.txHash, s.utxo.input.outputIndex);
+    const current = settlementFor(s);
+    if (!current) return;
+    setSettleBusy(key);
+    try {
+      const row = await cancelSettlement({
+        apiBase: apiBase || apiBaseDefault(),
+        network,
+        wallet,
+        address,
+        settlementId: current.id,
+      });
+      upsertSettlement(row);
+      onStatus?.(tr("Settlement cancelled.", "Liquidaci?n cancelada."), "ok");
+    } catch (e) {
+      onStatus?.(e instanceof Error ? e.message : String(e), "error");
+    } finally {
+      setSettleBusy(null);
+    }
+  };
 
   const filtered = streams.filter((s) => {
     if (filter === "beneficiary") return pkh && s.datum.schedule.beneficiary.hash === pkh;
@@ -73,7 +261,7 @@ export function StreamsTab({
 
   const claimableMyStreams = streams.filter((s) => {
     if (!pkh || s.datum.schedule.beneficiary.hash !== pkh) return false;
-    if (s.datum.buyoutAsk !== null && nowMs < s.datum.schedule.endTime) return false;
+    if (s.datum.buyout !== null && nowMs < s.datum.schedule.endTime) return false;
     const total = streamTotalAda(s);
     const vested = vestedQuantity(
       total,
@@ -87,7 +275,7 @@ export function StreamsTab({
 
   function openDrawer(
     key: string,
-    mode: "split" | "list" | "revoke" | "topup" | "transfer" | "settle",
+    mode: "split" | "list" | "revoke" | "transfer" | "settle",
     stream: DecodedStream,
   ) {
     if (drawer?.key === key && drawer.mode === mode) {
@@ -103,8 +291,6 @@ export function StreamsTab({
       setSettleAda(Math.max(5, Number((remAda * 0.94).toFixed(2))).toString());
     } else if (mode === "split") {
       setSplitPct(25);
-    } else if (mode === "topup") {
-      setTopupAda("10");
     } else if (mode === "transfer") {
       setTransferAddr("");
     }
@@ -199,10 +385,10 @@ export function StreamsTab({
           })();
 
           const listedInfo =
-            s.datum.buyoutAsk !== null
+            s.datum.buyout !== null && s.datum.buyout.askPolicy === "" && s.datum.buyout.askName === ""
               ? calcImpliedYield({
                   remainingLovelace: s.lovelace,
-                  askLovelace: s.datum.buyoutAsk,
+                  askLovelace: s.datum.buyout.askAmount,
                   endTimeMs: s.datum.schedule.endTime,
                   nowMs,
                 })
@@ -233,11 +419,11 @@ export function StreamsTab({
                       {tr("Staking Retained", "Staking Preservado")}
                     </span>
                   )}
-                  {s.datum.buyoutAsk !== null && listedInfo && (
+                  {s.datum.buyout !== null && listedInfo && (
                     <span className="lv-pill lv-pill-emerald">
                       {tr(
-                        `Listed @ ${fmtAda(s.datum.buyoutAsk)} ADA (${listedInfo.impliedAprPct.toFixed(1)}% APR)`,
-                        `Listado @ ${fmtAda(s.datum.buyoutAsk)} ADA (${listedInfo.impliedAprPct.toFixed(1)}% APR)`,
+                        `Listed @ ${fmtAda(s.datum.buyout.askAmount)} ADA (${listedInfo.impliedAprPct.toFixed(1)}% APR)`,
+                        `Listado @ ${fmtAda(s.datum.buyout.askAmount)} ADA (${listedInfo.impliedAprPct.toFixed(1)}% APR)`,
                       )}
                     </span>
                   )}
@@ -306,7 +492,7 @@ export function StreamsTab({
                   <>
                     <button
                       className="lv-btn lv-btn-primary"
-                      disabled={busy || !contract || claimable === 0n || (s.datum.buyoutAsk !== null && nowMs < s.datum.schedule.endTime)}
+                      disabled={busy || !contract || claimable === 0n || (s.datum.buyout !== null && nowMs < s.datum.schedule.endTime)}
                       onClick={() =>
                         contract &&
                         onExecuteTx(tr("Claim Accrued", "Cobrar Devengado"), () =>
@@ -317,7 +503,7 @@ export function StreamsTab({
                       {tr(`Claim ${fmtAda(claimable)} ADA`, `Cobrar ${fmtAda(claimable)} ADA`)}
                     </button>
 
-                    {s.datum.buyoutAsk === null && (
+                    {s.datum.buyout === null && (
                       <button
                         className="lv-btn lv-btn-secondary"
                         disabled={busy || !contract}
@@ -327,7 +513,7 @@ export function StreamsTab({
                       </button>
                     )}
 
-                    {!s.datum.revocable && s.datum.buyoutAsk === null && (
+                    {!s.datum.revocable && s.datum.buyout === null && (
                       <button
                         className="lv-btn lv-btn-secondary"
                         disabled={busy || !contract}
@@ -337,7 +523,7 @@ export function StreamsTab({
                       </button>
                     )}
 
-                    {s.datum.buyoutAsk !== null && (
+                    {s.datum.buyout !== null && (
                       <button
                         className="lv-btn lv-btn-secondary"
                         disabled={busy || !contract}
@@ -352,7 +538,7 @@ export function StreamsTab({
                       </button>
                     )}
 
-                    {!s.datum.revocable && s.datum.buyoutAsk === null && (
+                    {!s.datum.revocable && s.datum.buyout === null && (
                       <button
                         className="lv-btn lv-btn-secondary"
                         disabled={busy || !contract}
@@ -366,7 +552,7 @@ export function StreamsTab({
 
                 {isLocker && (
                   <>
-                    {s.datum.revocable && s.datum.buyoutAsk === null && !isBeneficiary && (
+                    {s.datum.revocable && s.datum.buyout === null && !isBeneficiary && (
                       <button
                         className="lv-btn lv-btn-secondary"
                         disabled={busy || !contract}
@@ -407,15 +593,7 @@ export function StreamsTab({
                         {tr("Fair Clawback (Revoke)", "Revocación Justa")}
                       </button>
                     )}
-                    {nowMs < s.datum.schedule.startTime && s.datum.buyoutAsk === null && (
-                      <button
-                        className="lv-btn lv-btn-secondary"
-                        disabled={busy || !contract}
-                        onClick={() => openDrawer(key, "topup", s)}
-                      >
-                        {tr("Top-Up", "Recargar (Top-Up)")}
-                      </button>
-                    )}
+
                     {nowMs > s.datum.schedule.recoveryTime && (
                       <button
                         className="lv-btn lv-btn-danger"
@@ -552,8 +730,10 @@ export function StreamsTab({
                           onExecuteTx(tr("List for Factoring", "Listar en Factoring"), () =>
                             contract.listForBuyout({
                               streamUtxo: s.utxo,
-                              askLovelace: askLov,
-                              deadline,
+                              askPolicy: "",
+                              askName: "",
+                              askAmount: askLov,
+                              deadline: deadline ?? undefined,
                             }),
                           );
                         }}
@@ -613,39 +793,6 @@ export function StreamsTab({
                 );
               })()}
 
-              {/* Inline Top-Up Drawer */}
-              {activeMode === "topup" && contract && (
-                <div className="lv-inline-drawer">
-                  <label className="lv-label">{tr("Add ADA before stream starts", "Agregar ADA antes del inicio")}</label>
-                  <div style={{ display: "flex", gap: 8 }}>
-                    <input
-                      className="lv-input mono"
-                      type="number"
-                      min="1"
-                      value={topupAda}
-                      onChange={(e) => setTopupAda(e.target.value)}
-                    />
-                    <button
-                      className="lv-btn lv-btn-primary"
-                      disabled={busy}
-                      onClick={() =>
-                        onExecuteTx(tr("Top-Up Stream", "Recargar Stream"), () =>
-                          contract.topUp({
-                            streamUtxo: s.utxo,
-                            addedLovelace: BigInt(Math.round((Number(topupAda) || 0) * 1_000_000)),
-                          }),
-                        )
-                      }
-                    >
-                      {tr("Top-Up", "Recargar")}
-                    </button>
-                    <button className="lv-btn lv-btn-secondary" onClick={() => setDrawer(null)}>
-                      {tr("Close", "Cerrar")}
-                    </button>
-                  </div>
-                </div>
-              )}
-
               {/* Inline Transfer Drawer */}
               {activeMode === "transfer" && contract && (
                 <div className="lv-inline-drawer">
@@ -662,10 +809,14 @@ export function StreamsTab({
                       disabled={busy || !transferAddr.trim()}
                       onClick={() => {
                         const info = deserializeAddress(transferAddr.trim());
+                        const stake = info.stakeCredentialHash
+                          ? { kind: info.stakeScriptCredentialHash ? "script" : "key", hash: info.stakeScriptCredentialHash || info.stakeCredentialHash } as const
+                          : null;
                         onExecuteTx(tr("Transfer Beneficiary", "Transferir Beneficiario"), () =>
                           contract.transferBeneficiary({
                             streamUtxo: s.utxo,
                             newBeneficiary: { kind: "key", hash: info.pubKeyHash },
+                            newBeneficiaryStake: stake,
                           }),
                         );
                       }}
@@ -679,27 +830,31 @@ export function StreamsTab({
                 </div>
               )}
 
-              {/* Inline MutualEarlySettle (Dynamic Discounting) Drawer */}
+              {/* Inline MutualEarlySettle (Dynamic Discounting) Drawer */ }
               {activeMode === "settle" && contract && (() => {
                 const settleLov = BigInt(Math.round((Number(settleAda) || 0) * 1_000_000));
                 const validSettle = settleLov >= 5_000_000n && settleLov <= s.lovelace;
                 const split = validSettle ? computeBuyoutSplit(settleLov, buyoutFeeBps) : null;
                 const daoSavings = s.lovelace > settleLov ? s.lovelace - settleLov : 0n;
+                const sr = settlementFor(s);
+                const isLocker = pkh === s.datum.schedule.locker.hash;
+                const isBeneficiaryParty = pkh === s.datum.schedule.beneficiary.hash;
+                const thisBusy = settleBusy === key;
                 return (
                   <div className="lv-inline-drawer">
                     <strong style={{ display: "block", marginBottom: 6 }}>
                       {tr(
-                        "Dynamic Discounting — MutualEarlySettle (Zero Double Capital)",
-                        "Descuento Dinámico — MutualEarlySettle (Cero Doble Capital)",
+                        "Dynamic Discounting ? MutualEarlySettle (2-step co-sign)",
+                        "Descuento Din?mico ? MutualEarlySettle (co-firma en 2 pasos)",
                       )}
                     </strong>
                     <p style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 0, marginBottom: 10 }}>
                       {tr(
-                        "Dual-signed by Treasury + Beneficiary: closes this locked UTxO directly, pays Beneficiary instant cash, collects 0.30% protocol fee, and releases the discount savings back to Treasury immediately.",
-                        "Firma dual Tesorería + Beneficiario: cierra este mismo UTxO bloqueado, paga efectivo inmediato al Beneficiario, cobra 0.30% de fee y libera el ahorro directo a la Tesorería sin capital extra.",
+                        "Safe 2-step flow: (1) locker requests, (2) counterparty builds+signs+offers (server verifies tx), (3) locker reviews and co-signs+submits. The server never signs and never moves funds.",
+                        "Flujo seguro en 2 pasos: (1) locker solicita, (2) contraparte construye+firma+oferta (servidor verifica tx), (3) locker revisa y co-firma+env?a. El servidor nunca firma ni mueve fondos.",
                       )}
                     </p>
-                    <label className="lv-label">{tr("Early Settlement Amount (ADA, min 5)", "Monto de Liquidación Anticipada (ADA, mín 5)")}</label>
+                    <label className="lv-label">{tr("Early Settlement Amount (ADA, min 5)", "Monto de Liquidaci?n Anticipada (ADA, m?n 5)")}</label>
                     <input
                       className="lv-input mono"
                       type="number"
@@ -715,34 +870,68 @@ export function StreamsTab({
                           <div className="mono" style={{ fontWeight: 700, color: "#34d399" }}>{fmtAda(split.sellerNet)} ADA</div>
                         </div>
                         <div>
-                          <div style={{ fontSize: 11, color: "var(--text-muted)" }}>{tr("Treasury Savings Unlocked", "Ahorro Tesorería Liberado")}</div>
+                          <div style={{ fontSize: 11, color: "var(--text-muted)" }}>{tr("Treasury Savings Unlocked", "Ahorro Tesorer?a Liberado")}</div>
                           <div className="mono" style={{ fontWeight: 700, color: "#38bdf8" }}>+{fmtAda(daoSavings)} ADA</div>
                         </div>
                         <div>
-                          <div style={{ fontSize: 11, color: "var(--text-muted)" }}>{tr("Protocol Fee (0.30%)", "Comisión Protocolo (0.30%)")}</div>
+                          <div style={{ fontSize: 11, color: "var(--text-muted)" }}>{tr("Protocol Fee (0.30%)", "Comisi?n Protocolo (0.30%)")}</div>
                           <div className="mono" style={{ fontWeight: 700 }}>{fmtAda(split.fee)} ADA</div>
                         </div>
                       </div>
                     )}
-                    <div style={{ display: "flex", gap: 8, marginTop: 12 }}>
-                      <button
-                        className="lv-btn lv-btn-primary"
-                        disabled={busy || !validSettle}
-                        onClick={() =>
-                          onExecuteTx(tr("Mutual Early Settle", "Liquidación Anticipada Mutua"), () =>
-                            contract.mutualEarlySettle({
-                              streamUtxo: s.utxo,
-                              settleLovelace: settleLov,
-                            }),
-                          )
-                        }
-                      >
-                        {tr("Build Dual-Signed Settlement Tx", "Construir Tx de Liquidación Dual")}
-                      </button>
+
+                    {sr && (
+                      <div style={{ marginTop: 12, padding: 10, borderRadius: 8, background: "rgba(255,255,255,0.04)", fontSize: 12 }}>
+                        <div><strong>{tr("Settlement", "Liquidaci?n")}:</strong> <span className="mono">{sr.id.slice(0, 12)}?</span> ? <span className="lv-pill">{sr.status}</span></div>
+                        <div className="mono" style={{ marginTop: 4, color: "var(--text-muted)", wordBreak: "break-all" }}>
+                          {tr("Amount", "Monto")}: {fmtAda(BigInt(sr.settleAmount))} ADA ? {tr("Locker", "Locker")}: {shortHash(sr.lockerAddress, 14, 10)}
+                        </div>
+                      </div>
+                    )}
+
+                    <div style={{ display: "flex", gap: 8, marginTop: 12, flexWrap: "wrap" }}>
+                      {isLocker && (!sr || sr.status === "cancelled" || sr.status === "completed") && (
+                        <button
+                          className="lv-btn lv-btn-primary"
+                          disabled={busy || thisBusy || !validSettle}
+                          onClick={() => doRequestSettlement(s)}
+                        >
+                          {thisBusy ? tr("Working...", "Trabajando...") : tr("1) Request Settlement (locker)", "1) Solicitar Liquidaci?n (locker)")}
+                        </button>
+                      )}
+                      {isBeneficiaryParty && sr && sr.status === "requested" && (
+                        <button
+                          className="lv-btn lv-btn-primary"
+                          disabled={busy || thisBusy}
+                          onClick={() => doOfferSettlement(s)}
+                        >
+                          {thisBusy ? tr("Working...", "Trabajando...") : tr("2) Build + Sign + Offer (beneficiary)", "2) Construir + Firmar + Ofertar (beneficiario)")}
+                        </button>
+                      )}
+                      {isLocker && sr && sr.status === "offered" && (
+                        <button
+                          className="lv-btn lv-btn-primary"
+                          disabled={busy || thisBusy}
+                          onClick={() => doCoSignAndComplete(s)}
+                        >
+                          {thisBusy ? tr("Working...", "Trabajando...") : tr("3) Co-sign + Submit (locker)", "3) Co-firmar + Enviar (locker)")}
+                        </button>
+                      )}
+                      {sr && (sr.status === "requested" || sr.status === "offered") && (isLocker || isBeneficiaryParty) && (
+                        <button className="lv-btn lv-btn-secondary" disabled={busy || thisBusy} onClick={() => doCancelSettlement(s)}>
+                          {tr("Cancel", "Cancelar")}
+                        </button>
+                      )}
+                      {!isLocker && !isBeneficiaryParty && (
+                        <span style={{ fontSize: 12, color: "var(--text-muted)" }}>{tr("Connect as locker or beneficiary to settle.", "Conecta como locker o beneficiario para liquidar.")}</span>
+                      )}
                       <button className="lv-btn lv-btn-secondary" onClick={() => setDrawer(null)}>
                         {tr("Close", "Cerrar")}
                       </button>
                     </div>
+                    <p style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 10, marginBottom: 0 }}>
+                      {tr("Server verifies the offered tx (amounts, parties, no third-party inputs) before the locker can co-sign. You always sign in your own wallet.", "El servidor verifica la tx ofrecida (montos, partes, sin inputs de terceros) antes de que el locker co-firme. Siempre firmas en tu propia wallet.")}
+                    </p>
                   </div>
                 );
               })()}

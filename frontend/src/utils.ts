@@ -79,7 +79,7 @@ export function streamNativeAssets(stream: DecodedStream): Array<{
 }
 
 export function isStreamFullySolvent(stream: DecodedStream, nowMs = Date.now()): boolean {
-  const { schedule, buyoutAsk } = stream.datum;
+  const { schedule, buyout } = stream.datum;
   if (schedule.vesting.length === 0 || schedule.startTime >= schedule.endTime) {
     return false;
   }
@@ -101,7 +101,13 @@ export function isStreamFullySolvent(stream: DecodedStream, nowMs = Date.now()):
     schedule.vesting.length === 1 &&
     schedule.vesting[0].policyId === "" &&
     schedule.vesting[0].assetName === "";
-  if (isPureAda && buyoutAsk !== null && buyoutAsk > stream.lovelace) {
+  if (
+    isPureAda &&
+    buyout !== null &&
+    buyout.askPolicy === "" &&
+    buyout.askName === "" &&
+    buyout.askAmount > stream.lovelace
+  ) {
     return false;
   }
   return true;

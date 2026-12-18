@@ -774,12 +774,17 @@ export default function App() {
           streams={streams}
           pkh={pkh}
           address={address}
+          wallet={wallet}
+          provider={provider}
+          apiBase={(import.meta.env.VITE_API_BASE_URL || "").trim().replace(/\/+$/, "") || window.location.origin}
           walletConnected={Boolean(wallet)}
           buyoutFeeBps={buyoutFeeBps}
+          feeCollectorAddress={settingsState?.current.feeCollector ?? ""}
           nowMs={nowMs}
           busy={txLocked}
           onRefresh={refreshData}
           onExecuteTx={executeTx}
+          onStatus={(msg, kind) => { setStatusMsg(msg); setStatusKind(kind === 'ok' ? 'success' : kind === 'error' ? 'error' : 'info'); }}
         />
       )}
 

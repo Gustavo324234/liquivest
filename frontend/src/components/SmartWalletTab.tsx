@@ -75,6 +75,11 @@ export function SmartWalletTab({
     ) {
       return null;
     }
+    // LV-09 treasury is governed by delegated withdraw-0 scripts (allow_list + datum_check + fee_cap)
+    // rather than a single spending limit. We pin to the configured stream address; until the
+    // stream address is known/configured we cannot construct the treasury safely.
+    const streamAddress = localStorage.getItem("liquivest_vault_stream_address_" + network) || "";
+    if (!streamAddress) return null;
     return new SmartWalletTreasury({
       provider,
       network,
@@ -86,7 +91,9 @@ export function SmartWalletTab({
       settingsPolicy: vaultCfg.walletConfigPolicyId,
       settingsTokenName: vaultCfg.walletConfigTokenName,
       admin: { kind: "key", hash: pkh },
-      spendingLimitLovelace: BigInt(Math.round((Number(vaultCfg.spendingLimitAda) || 100) * 1_000_000)),
+      liquivestScriptHash: localStorage.getItem("liquivest_vault_stream_hash_" + network) || "",
+      liquivestStreamAddress: streamAddress,
+      maxFeeLovelace: Math.round((Number(vaultCfg.spendingLimitAda) || 3) * 1_000_000),
     });
   }, [vaultCfg, wallet, pkh, provider, network]);
 
@@ -202,6 +209,11 @@ export function SmartWalletTab({
                       seedOutputIndex: seed.input.outputIndex,
                       spendingLimitAda: limitAda,
                     };
+                    const streamAddress = localStorage.getItem("liquivest_vault_stream_address_" + network) || "";
+                    const streamHash = localStorage.getItem("liquivest_vault_stream_hash_" + network) || "";
+                    if (!streamAddress || !streamHash) {
+                      throw new Error("Set the target LiquiVest stream address/hash in localStorage (liquivest_vault_stream_address_/liquivest_vault_stream_hash_) before minting the treasury.");
+                    }
                     const sw = new SmartWalletTreasury({
                       provider,
                       network,
@@ -210,11 +222,12 @@ export function SmartWalletTab({
                       settingsPolicy: vaultCfg.walletConfigPolicyId,
                       settingsTokenName: vaultCfg.walletConfigTokenName,
                       admin: { kind: "key", hash: pkh },
-                      spendingLimitLovelace: BigInt(Math.round((Number(limitAda) || 100) * 1_000_000)),
+                      liquivestScriptHash: streamHash,
+                      liquivestStreamAddress: streamAddress,
                     });
                     saveCfg(nextCfg);
                     await onExecuteTx(tr("1b · Mint Smart Wallet NFT", "1b · Mintear NFT Smart Wallet"), () =>
-                      sw.mintWalletToken(seed, { kind: "key", hash: pkh }),
+                      sw.mintWalletToken(seed),
                     );
                     setTimeout(refreshVault, 3000);
                   }}
@@ -339,7 +352,6 @@ export function SmartWalletTab({
                       throw new Error("WalletConfig Settings UTxO not indexed yet; wait ~20s and retry.");
                     }
                     return treasury.createStreamFromSmartWallet({
-                      contract,
                       treasuryUtxo: primaryVaultUtxo,
                       walletSettingsUtxo,
                       beneficiaryAddress: fundBenAddr.trim() || address,
@@ -348,7 +360,6 @@ export function SmartWalletTab({
                       endTimeMs: now + (Number(fundDays) || 10) * 86_400_000,
                       revocable: true,
                       signerKeyHashes: [pkh],
-                      preserveTreasuryStake: true,
                     });
                   });
                   setTimeout(refreshVault, 3000);

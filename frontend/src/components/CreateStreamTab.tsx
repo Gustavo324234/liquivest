@@ -114,17 +114,14 @@ export function CreateStreamTab({
     const adaLov = BigInt(Math.round((Number(r.amountAda) || 0) * 1_000_000));
     const tQty = BigInt(Math.floor(Number(r.tokenQty) || 0));
     const token = walletAssets.find((a) => a.unit === r.tokenUnit);
-    const assets =
+    const asset =
       token && tQty > 0n
-        ? [
-            { policyId: "", assetName: "", quantity: adaLov },
-            { policyId: token.policyId, assetName: token.assetName, quantity: tQty },
-          ]
+        ? { policyId: token.policyId, assetName: token.assetName, quantity: tQty }
         : undefined;
     return {
       beneficiaryAddress: r.beneficiary.trim(),
-      amountLovelace: assets ? undefined : adaLov,
-      assets,
+      amountLovelace: asset ? undefined : adaLov,
+      asset,
       startTimeMs: now,
       endTimeMs: now + r.durationMs,
       revocable: r.revocable,
