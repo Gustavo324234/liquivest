@@ -163,7 +163,7 @@ Or run each step individually:
 
 ```bash
 just build      # Compile Aiken validators (Plutus V3) & bundle off-chain SDK
-just test       # Run 96 Aiken unit tests (12 fuzz) + 59 off-chain unit tests (+ devnet if running)
+just test       # Run 107 Aiken tests (13 fuzz) + 72 off-chain unit tests (3 integration files need a devnet)
 just frontend   # Start the Preprod web dApp (Vite + React + CIP-30) on http://localhost:5173
 ```
 
@@ -174,7 +174,9 @@ cp frontend/.env.example frontend/.env.local   # optional: choose default networ
 cp server/.env.example server/.env             # set indexer keys and script/settings addresses
 ```
 
-> **Note on `just test`:** Without a running local Yaci DevKit (`INDEXER_URL`), the 2 off-chain integration tests (`contract.integration.test.ts`, `treasury.integration.test.ts`) and the `devnet` smoke test gracefully skip while all **96 Aiken checks** (12 fuzz) and **59 off-chain unit tests** execute. To run the full integration suite against a local devnet, start Yaci DevKit (`just -f devnet/Justfile dev` on Linux/macOS or `just -f devnet/Justfile docker-up` on Windows) and re-run `just test`.
+> **Note on `just test`:** Without a running local Yaci DevKit (`INDEXER_URL`), the 3 off-chain integration files (`contract.integration.test.ts`, `treasury.integration.test.ts`, `attack.integration.test.ts`) and the `devnet` smoke test gracefully skip while all **107 Aiken tests (13 fuzz)** and **72 off-chain unit tests** execute. To run the full integration suite against a local devnet, start Yaci DevKit (`just -f devnet/Justfile dev` on Linux/macOS or `just -f devnet/Justfile docker-up` on Windows) and re-run `just test`.
+>
+> **Note on the bundled blueprint:** After changing `on-chain/`, run `just build` (or copy `on-chain/plutus.json` to `blueprint/plutus.json`) and then `npm test` in `off-chain/`. Running `npx vitest run` directly does not regenerate `off-chain/src/blueprint.generated.ts` and can test against an older script.
 
 ## Troubleshooting
 

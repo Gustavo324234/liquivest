@@ -141,3 +141,5 @@ npm install
 npm run build
 npm test
 ```
+
+> **Note on the bundled blueprint:** After changing `on-chain/`, run `just build` (or copy `on-chain/plutus.json` to `blueprint/plutus.json`) and then `npm test` in `off-chain/`. Running `npx vitest run` directly does not regenerate `off-chain/src/blueprint.generated.ts` and can test against an older script.
