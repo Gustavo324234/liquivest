@@ -72,6 +72,8 @@ in LV-18.
   get 429 with `Retry-After`.
 - The client IP is the socket address. `x-forwarded-for` (first value) is only
   read when `LIQUIVEST_TRUST_PROXY=1`.
+- With `LIQUIVEST_TRUST_PROXY=0` behind a proxy, all requests arrive from
+  `127.0.0.1` and share a single bucket.
 - CORS is an explicit allow-list in `LIQUIVEST_ALLOWED_ORIGINS` (comma
   separated). Empty means same origin (no CORS headers). Wildcards are
   rejected at startup.
@@ -112,8 +114,15 @@ when the reverse proxy overwrites `x-forwarded-for`.
    }
    ```
 
+   Caddy overwrites `X-Forwarded-For` with the client IP as long as
+   `trusted_proxies` is not configured.
+
    For nginx, proxy to `http://127.0.0.1:8787` with TLS certificates and
-   `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`.
+   `proxy_set_header X-Forwarded-For $remote_addr;`.
+
+   The proxy must overwrite `X-Forwarded-For`, not append to whatever the
+   client sends. If it cannot, leave `LIQUIVEST_TRUST_PROXY=0` and rate-limit
+   by IP at the proxy.
 
 4. Back up `data/liquivest.sqlite` with SQLite's online backup, not by copying
    the live `-wal` files by hand:
