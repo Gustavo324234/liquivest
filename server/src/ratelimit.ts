@@ -50,8 +50,8 @@ export function createRateLimiter(options: RateLimitOptions): MiddlewareHandler 
 
   const cleanupTimer = setInterval(() => {
     const cutoff = now() - BUCKET_IDLE_MS;
-    for (const [ip, bucket] of buckets) {
-      if (bucket.lastRefillMs < cutoff) buckets.delete(ip);
+    for (const [key, bucket] of buckets) {
+      if (bucket.lastRefillMs < cutoff) buckets.delete(key);
     }
   }, CLEANUP_INTERVAL_MS);
   cleanupTimer.unref?.();
@@ -60,21 +60,19 @@ export function createRateLimiter(options: RateLimitOptions): MiddlewareHandler 
     if (c.req.path === "/health") return next();
 
     const currentMs = now();
-    const limit =
-      c.req.method.toUpperCase() === "POST"
-        ? options.postPerMin
-        : options.getPerMin;
+    const isPost = c.req.method.toUpperCase() === "POST";
+    const limit = isPost ? options.postPerMin : options.getPerMin;
     const ratePerMs = limit / 60_000;
-    const ip = clientIp(c, options.trustProxy);
+    const key = `${clientIp(c, options.trustProxy)}|${isPost ? "post" : "get"}`;
 
-    const bucket = buckets.get(ip) ?? {
+    const bucket = buckets.get(key) ?? {
       tokens: limit,
       lastRefillMs: currentMs,
     };
     const elapsed = Math.max(0, currentMs - bucket.lastRefillMs);
     bucket.tokens = Math.min(limit, bucket.tokens + elapsed * ratePerMs);
     bucket.lastRefillMs = currentMs;
-    buckets.set(ip, bucket);
+    buckets.set(key, bucket);
 
     if (bucket.tokens < 1) {
       const retryAfter = Math.max(
