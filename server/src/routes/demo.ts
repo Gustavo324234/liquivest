@@ -18,9 +18,10 @@ import { DemoValidationError, type DemoService } from "../demo.js";
 
 const LOCK_TTL_MS = 120_000;
 const MAX_DEMO_BODY_BYTES = 64 * 1024;
-/** VF-19: fixed daily-cap charges per demo action. */
+/** VF-19 / VF-24c: fixed daily-cap charges per demo action. */
 const DEMO_FUND_CHARGE_LOVELACE = 25_000_000;
 const DEMO_STREAM_CHARGE_LOVELACE = 12_000_000;
+const DEMO_SETTLE_CHARGE_LOVELACE = 1_000_000;
 
 type DemoAction = "fund" | "stream" | "settle";
 
@@ -145,7 +146,7 @@ export function registerDemoRoutes(
     if (!acquireLock(db, inflightKey, nowMs)) {
       return c.json({ error: "Another demo action is in flight for this wallet" }, 429);
     }
-    const actionKey = `lock:${demoAction}`;
+    const actionKey = "lock:demo";
     if (!acquireLock(db, actionKey, nowMs)) {
       db.deleteDemoState("preprod", inflightKey);
       return c.json({ error: "Demo sandbox is busy, retry shortly" }, 429);
@@ -229,12 +230,31 @@ export function registerDemoRoutes(
           return c.json({ error: "settleAmount must be positive" }, 400);
         }
       }
+      if (addressUsed + DEMO_SETTLE_CHARGE_LOVELACE > demo.dailyLimitLovelace) {
+        return c.json({ error: "Daily settle cap reached for this wallet" }, 429);
+      }
+      if (globalUsed + DEMO_SETTLE_CHARGE_LOVELACE > demo.globalDailyLimitLovelace) {
+        return c.json({ error: "Daily demo cap reached" }, 429);
+      }
       const result = await service.settle({
         network: "preprod",
         streamRef,
         beneficiaryAddress: address,
         settleAmount,
       });
+      const now = Date.now();
+      db.setDemoState(
+        "preprod",
+        addressKey,
+        String(addressUsed + DEMO_SETTLE_CHARGE_LOVELACE),
+        now,
+      );
+      db.setDemoState(
+        "preprod",
+        globalKey,
+        String(globalUsed + DEMO_SETTLE_CHARGE_LOVELACE),
+        now,
+      );
       return c.json(result);
     } catch (err) {
       if (err instanceof DemoValidationError) {

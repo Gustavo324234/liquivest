@@ -29,8 +29,8 @@ and (on Preprod only) demo sandbox.
   mainnet or when `LIQUIVEST_DEMO_MNEMONIC` is unset. Uses a SQLite lock, a
   per-wallet in-flight reservation, a per-wallet daily cap
   (`LIQUIVEST_DEMO_DAILY_CAP_LOVELACE`) and a global daily cap
-  (`LIQUIVEST_DEMO_GLOBAL_CAP_LOVELACE`). `fund` charges 25 ADA and `stream`
-  charges 12 ADA to both counters; `settle` only accepts a stream locked at
+  (`LIQUIVEST_DEMO_GLOBAL_CAP_LOVELACE`). `fund` charges 25 ADA, `stream`
+  charges 12 ADA, and `settle` charges 1 ADA to both counters; `settle` only accepts a stream locked at
   the LiquiVest script whose locker is the demo wallet and whose beneficiary
   is the requesting address. Requires CIP-8 signed requests with actions
   `demo:fund`, `demo:stream` and `demo:settle`.

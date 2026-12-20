@@ -478,29 +478,46 @@ async function koiosResolveUtxos(
   return filterToRefs((data as KoiosUtxo[]).map(mapKoiosUtxo), refs);
 }
 
+const KOIOS_SETTINGS_PAGE_SIZE = 50;
+const KOIOS_SETTINGS_MAX_PAGES = 10;
+
 async function koiosFetchSettings(
   indexer: IndexerConfig,
   network: NetworkConfig,
   fetchImpl: FetchLike,
 ): Promise<ChainSettings> {
-  const data = await requestJson(
-    `${indexer.url}/address_utxos?limit=50&offset=0`,
-    {
-      method: "POST",
-      headers: koiosHeaders(indexer.apiKey),
-      body: JSON.stringify({
-        _addresses: [network.settingsAddress],
-        _extended: true,
-      }),
-    },
-    fetchImpl,
-    "Koios settings",
-  );
-  if (!Array.isArray(data)) {
-    throw new ChainUnavailableError("Koios settings returned an unexpected response", 502);
-  }
   const unit = `${network.settingsPolicyId}${SETTINGS_TOKEN_NAME}`;
-  const candidates = (data as KoiosUtxo[]).map(mapKoiosUtxo);
+  const candidates: ChainUtxo[] = [];
+  let exhausted = true;
+  for (let page = 0; page < KOIOS_SETTINGS_MAX_PAGES; page++) {
+    const offset = page * KOIOS_SETTINGS_PAGE_SIZE;
+    const data = await requestJson(
+      `${indexer.url}/address_utxos?limit=${KOIOS_SETTINGS_PAGE_SIZE}&offset=${offset}`,
+      {
+        method: "POST",
+        headers: koiosHeaders(indexer.apiKey),
+        body: JSON.stringify({
+          _addresses: [network.settingsAddress],
+          _extended: true,
+        }),
+      },
+      fetchImpl,
+      "Koios settings",
+    );
+    if (!Array.isArray(data)) {
+      throw new ChainUnavailableError("Koios settings returned an unexpected response", 502);
+    }
+    for (const row of data as KoiosUtxo[]) {
+      candidates.push(mapKoiosUtxo(row));
+    }
+    if (data.length < KOIOS_SETTINGS_PAGE_SIZE) {
+      exhausted = false;
+      break;
+    }
+  }
+  if (exhausted) {
+    throw new ChainUnavailableError("Koios settings exceeded the page limit", 502);
+  }
   return decodeSingleSettings(candidates, unit, network);
 }
 

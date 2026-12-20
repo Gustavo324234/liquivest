@@ -672,6 +672,126 @@ describe("demo sandbox (LV-16)", () => {
       db.close();
     }
   });
+
+  it("uses a single lock:demo across fund, stream and settle (VF-24b)", async () => {
+    const config = preprodConfig({ LIQUIVEST_DEMO_MNEMONIC: MNEMONIC });
+    const db = openDatabase(":memory:", { nonceCleanupIntervalMs: 0 });
+    const service = demoServiceStub();
+    const identity = makeIdentity(0);
+    try {
+      db.setDemoState("preprod", "lock:demo", String(Date.now() + 60_000), Date.now());
+      const app = createApp({ config, db, demoService: service });
+
+      const fundBody = { address: identity.address };
+      const fundAuth = await signedRequestHeaders({
+        identity,
+        action: "demo:fund",
+        network: "preprod",
+        body: fundBody,
+      });
+      const fundRes = await post(app, "/api/demo/fund", fundAuth.headers, fundBody);
+      expect(fundRes.status).toBe(429);
+      expect(((await fundRes.json()) as { error: string }).error).toBe(
+        "Demo sandbox is busy, retry shortly",
+      );
+
+      const streamBody = { address: identity.address };
+      const streamAuth = await signedRequestHeaders({
+        identity,
+        action: "demo:stream",
+        network: "preprod",
+        body: streamBody,
+      });
+      const streamRes = await post(app, "/api/demo/stream", streamAuth.headers, streamBody);
+      expect(streamRes.status).toBe(429);
+      expect(((await streamRes.json()) as { error: string }).error).toBe(
+        "Demo sandbox is busy, retry shortly",
+      );
+
+      const settleBody = {
+        address: identity.address,
+        streamRef: { txHash: TX_HASH, outputIndex: 0 },
+        settleAmount: "6000000",
+      };
+      const settleAuth = await signedRequestHeaders({
+        identity,
+        action: "demo:settle",
+        network: "preprod",
+        body: settleBody,
+      });
+      const settleRes = await post(app, "/api/demo/settle", settleAuth.headers, settleBody);
+      expect(settleRes.status).toBe(429);
+      expect(((await settleRes.json()) as { error: string }).error).toBe(
+        "Demo sandbox is busy, retry shortly",
+      );
+    } finally {
+      db.close();
+    }
+  });
+
+  it("charges settle against the global daily cap and ignores failed validation (VF-24c)", async () => {
+    const config = preprodConfig({
+      LIQUIVEST_DEMO_MNEMONIC: MNEMONIC,
+      LIQUIVEST_DEMO_DAILY_CAP_LOVELACE: "50000000",
+      LIQUIVEST_DEMO_GLOBAL_CAP_LOVELACE: "1000000",
+    });
+    const db = openDatabase(":memory:", { nonceCleanupIntervalMs: 0 });
+    const service = demoServiceStub();
+    const first = makeIdentity(0);
+    const second = makeIdentity(0);
+    try {
+      const app = createApp({ config, db, demoService: service });
+
+      // Failed validation must not increment the counter.
+      service.settle.mockRejectedValueOnce(new DemoValidationError("Foreign stream"));
+      const badBody = {
+        address: first.address,
+        streamRef: { txHash: TX_HASH, outputIndex: 0 },
+        settleAmount: "6000000",
+      };
+      const badAuth = await signedRequestHeaders({
+        identity: first,
+        action: "demo:settle",
+        network: "preprod",
+        body: badBody,
+      });
+      expect((await post(app, "/api/demo/settle", badAuth.headers, badBody)).status).toBe(400);
+
+      // First valid settle consumes the 1 ADA global cap.
+      const okBody = {
+        address: first.address,
+        streamRef: { txHash: TX_HASH, outputIndex: 0 },
+        settleAmount: "6000000",
+      };
+      const okAuth = await signedRequestHeaders({
+        identity: first,
+        action: "demo:settle",
+        network: "preprod",
+        body: okBody,
+      });
+      expect((await post(app, "/api/demo/settle", okAuth.headers, okBody)).status).toBe(200);
+
+      // Next settle from a different wallet exceeds the global daily cap.
+      const secondBody = {
+        address: second.address,
+        streamRef: { txHash: TX_HASH, outputIndex: 1 },
+        settleAmount: "6000000",
+      };
+      const secondAuth = await signedRequestHeaders({
+        identity: second,
+        action: "demo:settle",
+        network: "preprod",
+        body: secondBody,
+      });
+      const capRes = await post(app, "/api/demo/settle", secondAuth.headers, secondBody);
+      expect(capRes.status).toBe(429);
+      expect(((await capRes.json()) as { error: string }).error).toBe(
+        "Daily demo cap reached",
+      );
+    } finally {
+      db.close();
+    }
+  });
 });
 
 describe("server hardening (VF-18, VF-21)", () => {

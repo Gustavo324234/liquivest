@@ -430,4 +430,41 @@ describe("VF-16 Settings NFT selection", () => {
       message: "Settings UTxO was not found",
     });
   });
+
+  it("VF-24a: Koios paginates past decoy UTxOs to find the real Settings NFT", async () => {
+    const page1 = Array.from({ length: 50 }, (_, i) =>
+      koiosUtxo(i.toString(16).padStart(64, "0"), false),
+    );
+    const page2 = [
+      ...Array.from({ length: 10 }, (_, i) =>
+        koiosUtxo((i + 50).toString(16).padStart(64, "0"), false),
+      ),
+      koiosUtxo("f".repeat(64), true),
+    ];
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json(page1))
+      .mockResolvedValueOnce(Response.json(page2));
+    vi.stubGlobal("fetch", fetchMock);
+    const settings = await createChainAdapter(koiosConfig()).fetchSettings("preprod");
+    expect(settings.buyoutFeeBps).toBe(250);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(String(fetchMock.mock.calls[0]![0])).toContain("offset=0");
+    expect(String(fetchMock.mock.calls[1]![0])).toContain("offset=50");
+  });
+
+  it("VF-24a: Koios returns 502 when settings pages exceed the limit", async () => {
+    const fullPage = Array.from({ length: 50 }, (_, i) =>
+      koiosUtxo(i.toString(16).padStart(64, "0"), false),
+    );
+    const fetchMock = vi.fn(async () => Response.json(fullPage));
+    vi.stubGlobal("fetch", fetchMock);
+    await expect(
+      createChainAdapter(koiosConfig()).fetchSettings("preprod"),
+    ).rejects.toMatchObject({
+      status: 502,
+      message: "Koios settings exceeded the page limit",
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(10);
+  });
 });
