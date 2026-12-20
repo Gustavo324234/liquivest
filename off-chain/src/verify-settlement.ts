@@ -545,18 +545,9 @@ export async function verifySettlementTx(
     const overlap = matchesCred(feeCollectorCreds, datum.schedule.locker) ? fee : 0n;
     const effectiveLockerSavings = lockerReceived - overlap;
 
-    // When the locker is the tx builder (cosignerRole === "beneficiary") and the
-    // stream is in ADA, network fee is legitimately deducted from the locker's change.
-    // This allowance only applies to outputs that already satisfy the on-chain tag rule.
-    const txFee = BigInt(body.fee());
-    const adjustedLockerSavings =
-      isAda && params.cosignerRole === "beneficiary"
-        ? effectiveLockerSavings + txFee
-        : effectiveLockerSavings;
-
-    if (adjustedLockerSavings < lockerSavings) {
+    if (effectiveLockerSavings < lockerSavings) {
       throw new SettlementVerificationError(
-        `Rejected locker savings: expected >= ${lockerSavings}, got ${adjustedLockerSavings}`,
+        `Rejected locker savings: expected >= ${lockerSavings}, got ${effectiveLockerSavings}`,
       );
     }
   }
