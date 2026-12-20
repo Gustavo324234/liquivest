@@ -1387,8 +1387,8 @@ fn settle_ada_tx(
   }
 }
 
-// C29: Settling for the full locked amount leaves no savings, so no locker output is required.
-test c29_mutual_early_settle_zero_savings_needs_no_locker_output() {
+// C31: Settling for the full locked amount leaves no savings, so no locker output is required.
+test c31_mutual_early_settle_zero_savings_needs_no_locker_output() {
   let ref = mk_ref(0)
   let datum = settle_ada_datum()
   // raw_fee = 300_000 -> floor 1_500_000, seller_net = 98_500_000.
@@ -1408,8 +1408,8 @@ test c29_mutual_early_settle_zero_savings_needs_no_locker_output() {
   run_spend(datum, MutualEarlySettle { settle_amount: 100_000_000 }, ref, tx)
 }
 
-// C30: Locker savings may be split across several tagged outputs to the locker credential.
-test c30_mutual_early_settle_savings_split_across_outputs() {
+// C32: Locker savings may be split across several tagged outputs to the locker credential.
+test c32_mutual_early_settle_savings_split_across_outputs() {
   let ref = mk_ref(0)
   let datum = settle_ada_datum()
   let locker_addr = vkey_address(locker_pkh, None)
@@ -1431,8 +1431,8 @@ test c30_mutual_early_settle_savings_split_across_outputs() {
   run_spend(datum, MutualEarlySettle { settle_amount: 80_000_000 }, ref, tx)
 }
 
-// C31: Locker is also the fee collector: one merged output holding fee + savings is accepted.
-test c31_mutual_early_settle_locker_is_collector_merged_output() {
+// C33: Locker is also the fee collector: one merged output holding fee + savings is accepted.
+test c33_mutual_early_settle_locker_is_collector_merged_output() {
   let ref = mk_ref(0)
   let datum = settle_ada_datum()
   let locker_addr = vkey_address(locker_pkh, None)

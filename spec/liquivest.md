@@ -480,7 +480,7 @@ Every spend first asserts:
 
 ---
 
-## 8. Traceable Completeness Conditions (`C1`–`C31`)
+## 8. Traceable Completeness Conditions (`C1`–`C33`)
 
 Every condition below represents a valid transaction or configuration that **must** succeed in unit and integration tests (`LV-06` / `LV-12`):
 
@@ -515,11 +515,9 @@ Every condition below represents a valid transaction or configuration that **mus
 - **`C29` (Partial `Claim` Followed by `Revoke` or `MutualEarlySettle`)**: After a beneficiary partially claims `40%` of a stream, a subsequent `Revoke` (at `60%` vested) pushes only the incremental `20%` owed, or a subsequent `MutualEarlySettle` (after `ConfirmStream`) settles up to the remaining `60%` `locked_qty`.
 - **`C30` (CIP-33 Reference Script Spend Execution)**: Spending a stream UTxO that carries `reference_script == None` by referencing an external CIP-33 UTxO publishing `stream.spend` succeeds identically across all 10 redeemers without attaching script bytes inline.
 
-> **Test-ID note:** `C29` and `C30` above trace to pre-existing tests in `claim_revoke.test.ak`. The on-chain locker-savings suite in `market_settle.test.ak` reuses the labels `C29`–`C31`; the entries below name their exact test functions to keep the trace unambiguous.
-
-- **`C29` (`c29_mutual_early_settle_zero_savings_needs_no_locker_output`)**: Settling for the full locked amount leaves no savings, so no locker output is required.
-- **`C30` (`c30_mutual_early_settle_savings_split_across_outputs`)**: Locker savings may be split across several tagged outputs to the locker credential.
-- **`C31` (`c31_mutual_early_settle_locker_is_collector_merged_output`)**: Locker is also the fee collector: one merged output holding fee + savings is accepted.
+- **`C31` (`c31_mutual_early_settle_zero_savings_needs_no_locker_output`)**: Settling for the full locked amount leaves no savings, so no locker output is required.
+- **`C32` (`c32_mutual_early_settle_savings_split_across_outputs`)**: Locker savings may be split across several tagged outputs to the locker credential.
+- **`C33` (`c33_mutual_early_settle_locker_is_collector_merged_output`)**: Locker is also the fee collector: one merged output holding fee + savings is accepted.
 
 ---
 
