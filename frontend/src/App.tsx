@@ -13,6 +13,11 @@ import {
   fetchBackendStreams,
   type ProviderInfo,
 } from "./provider.ts";
+import {
+  fetchBackendConfig,
+  isDemoSandboxEnabled,
+  type BackendConfig,
+} from "./demo.ts";
 import { wrapWalletLiveUtxos } from "./live-utxos.ts";
 import { useI18n } from "./i18n.tsx";
 import {
@@ -30,8 +35,9 @@ import {
 } from "./components/CreateStreamTab.tsx";
 import { SmartWalletTab } from "./components/SmartWalletTab.tsx";
 import { GovernanceTab } from "./components/GovernanceTab.tsx";
+import { TrySandboxTab } from "./components/TrySandboxTab.tsx";
 
-type TabId = "streams" | "market" | "create" | "vault" | "governance";
+type TabId = "streams" | "market" | "create" | "vault" | "governance" | "try";
 type SelectedNetwork = "preprod" | "mainnet";
 
 function initialNetwork(): SelectedNetwork {
@@ -57,6 +63,7 @@ function initialTabFromHash(): TabId {
     if (h === "create") return "create";
     if (h === "vault") return "vault";
     if (h === "governance") return "governance";
+    if (h === "try") return "try";
   }
   return "streams";
 }
@@ -94,8 +101,31 @@ export default function App() {
     };
   }, [network]);
 
+  const [backendConfig, setBackendConfig] = useState<BackendConfig | null>(null);
+  const demoEnabled = isDemoSandboxEnabled(network, backendConfig);
+
+  useEffect(() => {
+    let cancelled = false;
+    fetchBackendConfig()
+      .then((cfg) => {
+        if (!cancelled) setBackendConfig(cfg);
+      })
+      .catch(() => {
+        if (!cancelled) setBackendConfig({ networks: {} });
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [network]);
+
   const [activeTab, setActiveTab] = useState<TabId>(initialTabFromHash);
   const [nowMs, setNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    if (activeTab === "try" && !demoEnabled) {
+      setActiveTab("streams");
+    }
+  }, [activeTab, demoEnabled]);
 
   // Wallet state
   const [walletNames, setWalletNames] = useState<string[]>([]);
@@ -739,7 +769,7 @@ export default function App() {
         </div>
       )}
 
-      {/* 5 Institutional Product Tabs */}
+      {/* 5 Institutional Product Tabs (+ Preprod-only Sandbox Guide) */}
       <nav className="lv-tabs">
         {(
           [
@@ -748,7 +778,10 @@ export default function App() {
             ["create", tr("Create & Batch Payroll", "Crear y Nómina en Lote")],
             ["vault", tr("B2B Smart Wallet", "Bóveda Smart Wallet")],
             ["governance", tr("Governance & Proofs", "Gobernanza y Pruebas")],
-          ] as const
+            ...(network === "preprod" && demoEnabled
+              ? ([["try", tr("Try Sandbox (5 min)", "Probar Sandbox (5 min)")]] as const)
+              : []),
+          ] as ReadonlyArray<readonly [TabId, string]>
         ).map(([id, label]) => (
           <button
             key={id}
@@ -776,7 +809,10 @@ export default function App() {
           address={address}
           wallet={wallet}
           provider={provider}
-          apiBase={(import.meta.env.VITE_API_BASE_URL || "").trim().replace(/\/+$/, "") || window.location.origin}
+          apiBase={
+            (import.meta.env.VITE_API_BASE_URL || "").trim().replace(/\/+$/, "") ||
+            (typeof window !== "undefined" ? window.location.origin : "")
+          }
           walletConnected={Boolean(wallet)}
           buyoutFeeBps={buyoutFeeBps}
           feeCollectorAddress={settingsState?.current.feeCollector ?? ""}
@@ -859,6 +895,37 @@ export default function App() {
             {tr("Loading chain provider...", "Cargando proveedor de cadena...")}
           </div>
         ))}
+
+      {activeTab === "try" && network === "preprod" && demoEnabled && (
+        <TrySandboxTab
+          lang={lang}
+          network={network}
+          demoEnabled={demoEnabled}
+          apiBase={
+            (import.meta.env.VITE_API_BASE_URL || "").trim().replace(/\/+$/, "") ||
+            (typeof window !== "undefined" ? window.location.origin : "")
+          }
+          wallet={wallet}
+          provider={provider}
+          address={address}
+          pkh={pkh}
+          streams={streams}
+          buyoutFeeBps={buyoutFeeBps}
+          feeCollectorAddress={settingsState?.current.feeCollector ?? ""}
+          busy={txLocked}
+          onRefresh={refreshData}
+          onJumpToStreams={() => {
+            setActiveTab("streams");
+            if (typeof window !== "undefined") {
+              window.history.replaceState(null, "", "#streams");
+            }
+          }}
+          onStatus={(msg, kind) => {
+            setStatusMsg(msg);
+            setStatusKind(kind === "ok" ? "success" : kind === "error" ? "error" : "info");
+          }}
+        />
+      )}
     </div>
   );
 }

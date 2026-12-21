@@ -1,0 +1,33 @@
+# Frontend component (Vite + React)
+# Part of liquivest
+
+set windows-shell := ["powershell.exe", "-NoLogo", "-Command"]
+
+[unix]
+_install:
+    @if [ ! -d node_modules ] || [ package.json -nt node_modules ]; then npm install --no-fund --no-audit --loglevel=error; fi
+    @if [ ! -f ../off-chain/dist/index.js ]; then just -f ../off-chain/Justfile build; fi
+
+[windows]
+_install:
+    @if (-not (Test-Path 'node_modules') -or ((Get-Item 'package.json').LastWriteTime -gt (Get-Item 'node_modules').LastWriteTime)) { npm install --no-fund --no-audit --loglevel=error }
+    @if (-not (Test-Path '../off-chain/dist/index.js')) { just -f ../off-chain/Justfile build }
+
+build: _install
+    @npm run --silent build
+
+test: _install
+    @npx tsc --noEmit
+    @npm run --silent test
+
+dev: _install
+    npm run dev -- --host
+
+[unix]
+clean:
+    @rm -rf node_modules dist
+
+[windows]
+clean:
+    @if (Test-Path 'node_modules') { Remove-Item -Recurse -Force 'node_modules' }
+    @if (Test-Path 'dist') { Remove-Item -Recurse -Force 'dist' }
