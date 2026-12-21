@@ -1,0 +1,13 @@
+{
+  "network": "mainnet",
+  "status": "pending-audit-and-ceremony",
+  "minApplyDelayMs": 86400000,
+  "validator": {
+    "title": "liquivest.stream.spend",
+    "scriptHash": "12d05dbae5c4385ac44166e761c5888ac4edd5e6695172a95a412353",
+    "compiledCodeBytes": 9096
+  },
+  "settings": null,
+  "referenceScriptUtxo": null,
+  "treasury": null
+}
