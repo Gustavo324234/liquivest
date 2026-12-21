@@ -1,0 +1,44 @@
+name: Devnet Integration
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  devnet:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      CARDANO_INIT_REQUIRE_DEVNET: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - uses: aiken-lang/setup-aiken@v1
+        with:
+          version: v1.1.24
+
+      - uses: extractions/setup-just@v2
+
+      - name: Cache Yaci DevKit
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.yaci-cli
+          key: yaci-devkit-${{ runner.os }}-0.12.0
+
+      - name: Install @bloxbean/yaci-devkit@0.12.0
+        run: npm install -g @bloxbean/yaci-devkit@0.12.0
+
+      - name: Build on-chain blueprint and off-chain SDK
+        run: |
+          just build-on-chain
+          just build-off-chain
+
+      - name: Run devnet integration & attack tests
+        run: just test-integration

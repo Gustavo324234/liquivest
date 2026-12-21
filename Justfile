@@ -1,10 +1,26 @@
 # liquivest — Cardano protocol project
 # Cross-platform Justfile (Linux, macOS, and Windows PowerShell).
+#
+# Devnet integration tests are required by default (`CARDANO_INIT_REQUIRE_DEVNET=1`).
+# To skip devnet locally when Docker/yaci-devkit is unavailable, run:
+#   CARDANO_INIT_REQUIRE_DEVNET="" just test    (Unix)
+#   $env:CARDANO_INIT_REQUIRE_DEVNET=""; just test  (PowerShell)
 
 set windows-shell := ["powershell.exe", "-NoLogo", "-Command"]
 
+export CARDANO_INIT_REQUIRE_DEVNET := env("CARDANO_INIT_REQUIRE_DEVNET", "1")
+
 default:
     @just --list
+
+# --- Static & version checks ---
+check-versions:
+    @echo '{{BOLD + CYAN}}▶ repo · checking pinned dependency versions{{NORMAL}}'
+    @node scripts/check-versions.mjs
+
+fmt-check:
+    @echo '{{BOLD + CYAN}}▶ on-chain · checking Aiken formatting{{NORMAL}}'
+    @just -f on-chain/Justfile fmt-check
 
 # --- On-chain (Aiken) ---
 build-on-chain:
@@ -33,51 +49,45 @@ test-server:
     @echo '{{BOLD + CYAN}}▶ server · testing · Hono{{NORMAL}}'
     @just -f server/Justfile test
 
+# --- Frontend (Vite + React) ---
+build-frontend: build-off-chain
+    @echo '{{BOLD + CYAN}}▶ frontend · building · Vite{{NORMAL}}'
+    @just -f frontend/Justfile build
+
+test-frontend: build-off-chain
+    @echo '{{BOLD + CYAN}}▶ frontend · testing · Vitest{{NORMAL}}'
+    @just -f frontend/Justfile test
+
 # --- Devnet (Yaci DevKit) ---
 test-integration:
     @echo '{{BOLD + CYAN}}▶ devnet · integration test · Yaci DevKit{{NORMAL}}'
     @just -f devnet/Justfile test
 
 # --- Aggregate tasks ---
-[windows]
-build-frontend: build-off-chain
-    @echo '{{BOLD + CYAN}}▶ frontend · building · Vite{{NORMAL}}'
-    @if (-not (Test-Path 'frontend/node_modules')) { Push-Location frontend; npm install --no-fund --no-audit --loglevel=error; Pop-Location }
-    Push-Location frontend; npm run --silent build; Pop-Location
-
-[unix]
-build-frontend: build-off-chain
-    @echo '{{BOLD + CYAN}}▶ frontend · building · Vite{{NORMAL}}'
-    cd frontend && npm ci --silent && npm run build
-
 build: build-on-chain build-off-chain build-server build-frontend
     @echo '{{BOLD + GREEN}}✓ Build complete{{NORMAL}}'
 
-# Build the blueprint first (consumers read ../blueprint/plutus.json), then run
-# each component's tests in role order.
-test: build-on-chain test-on-chain test-off-chain test-server test-integration
+# All non-devnet checks and unit tests.
+test-unit: check-versions fmt-check build-on-chain test-on-chain test-off-chain test-server test-frontend
+    @echo '{{BOLD + GREEN}}✓ Unit tests and static checks passed{{NORMAL}}'
+
+# Full gate: version checks, formatting, all unit tests, and devnet integration tests.
+test: test-unit test-integration
     @echo '{{BOLD + BLACK + BG_GREEN}}  ✓  All tests passed  {{NORMAL}}'
 
 # One-command quickstart: build on-chain + off-chain and launch the Preprod dApp.
 demo: build frontend
 
-# --- Frontend (Vite + React) ---
-[unix]
+# --- Frontend dev server ---
 frontend:
-    @if [ ! -d off-chain/dist ]; then just build; fi
-    @if [ ! -d frontend/node_modules ]; then cd frontend && npm install --no-fund --no-audit --loglevel=error; fi
-    cd frontend && npm run dev -- --host
-
-[windows]
-frontend:
-    @if (-not (Test-Path 'off-chain/dist')) { just build }
-    @if (-not (Test-Path 'frontend/node_modules')) { Push-Location frontend; npm install --no-fund --no-audit --loglevel=error; Pop-Location }
-    Push-Location frontend; npm run dev -- --host; Pop-Location
+    @just -f frontend/Justfile dev
 
 [unix]
 clean:
     just -f on-chain/Justfile clean
     just -f off-chain/Justfile clean
+    just -f server/Justfile clean
+    just -f frontend/Justfile clean
     just -f devnet/Justfile clean
     rm -f blueprint/plutus.json
     @echo '{{BOLD + GREEN}}✓ Clean complete{{NORMAL}}'
@@ -86,6 +96,8 @@ clean:
 clean:
     just -f on-chain/Justfile clean
     just -f off-chain/Justfile clean
+    just -f server/Justfile clean
+    just -f frontend/Justfile clean
     just -f devnet/Justfile clean
     @if (Test-Path 'blueprint/plutus.json') { Remove-Item -Force 'blueprint/plutus.json' }
     @echo '{{BOLD + GREEN}}✓ Clean complete{{NORMAL}}'

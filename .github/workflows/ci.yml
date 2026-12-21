@@ -6,6 +6,15 @@ on:
   pull_request:
 
 jobs:
+  check-versions:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: node scripts/check-versions.mjs
+
   on-chain:
     runs-on: ubuntu-latest
     defaults:
@@ -16,9 +25,10 @@ jobs:
       - uses: aiken-lang/setup-aiken@v1
         with:
           version: v1.1.24
+      - run: aiken fmt --check
       - run: aiken check
 
-  off-chain-and-frontend:
+  off-chain-server-frontend:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -33,14 +43,24 @@ jobs:
           cd on-chain
           aiken build
           cp plutus.json ../blueprint/plutus.json
-      - name: Install & test off-chain
+      - name: Install, build & test off-chain
         working-directory: off-chain
         run: |
           npm ci
+          npm run typecheck
           npm run build
           npm test
-      - name: Install & build frontend
+      - name: Install, build & test server
+        working-directory: server
+        run: |
+          npm ci
+          npx tsc --noEmit
+          npm run build
+          npm test
+      - name: Install, typecheck, test & build frontend
         working-directory: frontend
         run: |
           npm ci
+          npx tsc --noEmit
+          npm test
           npm run build
