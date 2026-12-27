@@ -301,9 +301,11 @@ const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 /**
  * Wait until a submitted tx is on chain (its outputs are queryable). Indexers
  * return 404 for a not-yet-included tx, so errors are retried. With `address`,
- * also wait until that address lists the tx's outputs: a public indexer can
+ * ALSO wait until that address lists the tx's outputs: a public indexer can
  * serve a tx before its address index catches up, and the next command would
- * see a stale wallet.
+ * see a stale wallet. That second check is a hint only: `getChangeAddress()`
+ * can return another unused address on each call, so the tx may be on chain
+ * with its change elsewhere. Querying the tx by hash is the proof it landed.
  */
 export async function waitForTx(
   provider: ChainProvider,
@@ -314,10 +316,10 @@ export async function waitForTx(
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     try {
+      if ((await provider.fetchUTxOs(txHash)).length > 0) return;
       if (
-        (await provider.fetchUTxOs(txHash)).length > 0 &&
-        (address === undefined ||
-          (await provider.fetchAddressUTxOs(address)).some((u) => u.input.txHash === txHash))
+        address !== undefined &&
+        (await provider.fetchAddressUTxOs(address)).some((u) => u.input.txHash === txHash)
       )
         return;
     } catch {
