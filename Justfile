@@ -36,7 +36,9 @@ build-off-chain:
     @echo '{{BOLD + CYAN}}▶ off-chain · building · MeshJS{{NORMAL}}'
     @just -f off-chain/Justfile build
 
-test-off-chain:
+# Package tests need the blueprint, so they build it first: it is a build
+# artifact and is absent in a fresh checkout (CI) until someone builds.
+test-off-chain: build-on-chain
     @echo '{{BOLD + CYAN}}▶ off-chain · testing · MeshJS{{NORMAL}}'
     @just -f off-chain/Justfile test
 
@@ -45,7 +47,7 @@ build-server:
     @echo '{{BOLD + CYAN}}▶ server · building · Hono{{NORMAL}}'
     @just -f server/Justfile build
 
-test-server:
+test-server: build-on-chain
     @echo '{{BOLD + CYAN}}▶ server · testing · Hono{{NORMAL}}'
     @just -f server/Justfile test
 
@@ -54,7 +56,7 @@ build-frontend: build-off-chain
     @echo '{{BOLD + CYAN}}▶ frontend · building · Vite{{NORMAL}}'
     @just -f frontend/Justfile build
 
-test-frontend: build-off-chain
+test-frontend: build-on-chain build-off-chain
     @echo '{{BOLD + CYAN}}▶ frontend · testing · Vitest{{NORMAL}}'
     @just -f frontend/Justfile test
 
