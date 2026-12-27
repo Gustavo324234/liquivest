@@ -205,7 +205,16 @@ describe.skipIf(!hasDevnet)("LiquiVest E2E with CIP-33 Reference Script (Yaci De
         feeCollectorAddress: treasuryAddr,
       });
       const buyoutHash = await signAndSubmit(buyoutTx);
-      await waitForTx(provider, buyoutHash, buyerAddr(buyerWallet));
+      try {
+        await waitForTx(provider, buyoutHash, buyerAddr(buyerWallet));
+      } catch (err) {
+        const tip = await provider.fetchLatestBlock().catch(() => undefined);
+        const seen = (await provider.fetchUTxOs(buyoutHash).catch(() => [])).length;
+        throw new Error(
+          `${(err as Error).message}; tip=${String(tip?.height)} at ${String(tip?.time)}; ` +
+            `buyoutOutputsIndexed=${seen}`,
+        );
+      }
 
       const bought = (
         await buyerContract.fetchStreams(treasuryStake || undefined)

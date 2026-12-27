@@ -355,7 +355,15 @@ export class SmartWalletTreasury {
   }
 
   async fetchTreasuryUtxos(): Promise<UTxO[]> {
-    return this.provider.fetchAddressUTxOs(this.walletAddress);
+    const utxos = await this.provider.fetchAddressUTxOs(this.walletAddress);
+    // Yaci DevKit returns a dataHash next to the inline datum that does not
+    // match the hash Mesh computes from it, and Mesh refuses such a UTxO. Keep
+    // the datum and drop the hash so a later spend can resolve it.
+    return utxos.map((utxo) => {
+      if (utxo.output.plutusData === undefined) return utxo;
+      const { dataHash: _dataHash, ...output } = utxo.output;
+      return { ...utxo, output };
+    });
   }
 
   private async pickCollateral(): Promise<UTxO> {
