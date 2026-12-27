@@ -53,6 +53,22 @@ just -f <dir>/Justfile dev        # run its dev/watch/devnet mode (only where it
 
 `just -f devnet/Justfile dev` starts a persistent local devnet and writes its connection details into `.env`; off-chain/consumer components then pick it up automatically. `just test-integration` spins the devnet up, runs a smoke test, and tears it down.
 
+### Devnet is required by default
+
+`just test` (and `CARDANO_INIT_REQUIRE_DEVNET`) treats a missing `yaci-devkit` as a hard failure: CI must prove the devnet really came up, not skip the integration tests. On a machine without Yaci DevKit, opt out explicitly for that one command:
+
+```bash
+# Unix
+CARDANO_INIT_REQUIRE_DEVNET="" just test
+```
+
+```powershell
+# Windows PowerShell
+$env:CARDANO_INIT_REQUIRE_DEVNET=""; just test
+```
+
+With the variable empty the integration tests skip themselves and the rest still runs. Never set it empty in CI.
+
 ## Components
 
 ### On-chain — Aiken (`on-chain/`, Aiken)
