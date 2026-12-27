@@ -40,5 +40,22 @@ jobs:
           just build-on-chain
           just build-off-chain
 
+      - name: Show the devnet toolchain
+        run: |
+          command -v yaci-devkit && yaci-devkit --version || echo "yaci-devkit is not on PATH"
+          node --version
+          just --version
+
       - name: Run devnet integration & attack tests
-        run: just test-integration
+        run: |
+          set -o pipefail
+          if just test-integration 2>&1 | tee devnet-run.log; then
+            exit 0
+          fi
+          # The job log needs an account to read; a check annotation does not.
+          # Publish the tail as annotations so an anonymous reader sees why it failed.
+          tail -n 25 devnet-run.log | tr -d '\r' | tr -d '\000' | while IFS= read -r line; do
+            line=$(printf '%s' "$line" | sed 's/%/%25/g')
+            echo "::error title=devnet failure::$line"
+          done
+          exit 1
