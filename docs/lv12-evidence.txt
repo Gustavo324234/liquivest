@@ -1,0 +1,63 @@
+LV-12 integration evidence (VF-13 / VF-13b)
+Fecha: 2026-12-27 21:31 UTC
+Commit: 2b0ffc2ac67497e2b1ec4a181eeff573f565ec3e
+Rama: mainnet-prep
+Run: GitHub Actions "Devnet Integration" #7, id 52174088806
+URL: https://github.com/Gustavo324234/liquivest/actions/runs/52174088806
+Resultado del job "devnet": success (inicio 21:28:28 UTC, fin 21:31:07 UTC)
+Node (runner): 22 (actions/setup-node)   Yaci DevKit: @bloxbean/yaci-devkit@0.12.0   Aiken: v1.1.24
+Script hash on-chain: 12d05dbae5c4385ac44166e761c5888ac4edd5e6695172a95a412353
+Comando (workflow devnet.yml): just test-integration
+  -> sh devnet/scripts/devnet-test.sh
+     - arranca un devnet Yaci efímero (yaci-devkit up --enable-yaci-store)
+     - espera cadena avanzando + faucet operativo
+     - node integration.test.mjs
+     - INDEXER_URL=http://localhost:8080/api/v1/ just -f off-chain/Justfile test
+       (ese suite incluye los tres archivos de integración, que se auto-omiten sin INDEXER_URL)
+
+## Suites ejecutadas contra el devnet
+
+| Archivo | Test | Resultado |
+|---|---|---|
+| off-chain/src/contract.integration.test.ts | runs full lifecycle in ADA and tUSDM: Create -> Split -> Confirm -> Partial Claim -> List -> Buyout -> Revoke -> MutualEarlySettle | pasa |
+| off-chain/src/treasury.integration.test.ts | creates SmartWalletTreasury, funds stream with locker == admin, allows admin Confirm/Revoke, and rejects non-LiquiVest outputs | pasa |
+| off-chain/src/attack.integration.test.ts | the node rejects all 4 forged attacks (no local evaluator) and accepts the honest control txs | pasa |
+
+Control honesto con liquidación: el ciclo de contract.integration.test.ts incluye
+`MutualEarlySettle` en ADA y en tUSDM, con la salida de ahorro del locker marcada
+con su datum (`OwnOutputReference`), y el nodo la acepta.
+
+Ataques rechazados por el nodo (fallo de script), sin evaluador local:
+1. Omitir la comisión del protocolo.
+2. Comprar un stream después de `end_time`.
+3. Revocar hacia una stake key ajena.
+4. Omitir el ahorro del locker en `MutualEarlySettle`.
+
+## Nota sobre la salida literal
+
+La salida completa de vitest está en el run de GitHub Actions del enlace de arriba
+(paso "Run devnet integration & attack tests"). No se copia aquí porque la API de
+GitHub no permite descargar logs de Actions sin un token autenticado (devuelve
+HTTP 403), y esta máquina no tiene sesión de `gh`. El run solo se marca como
+`success` si el devnet arrancó y las tres suites pasaron.
+
+## Hallazgos de los runs 1 a 6 (todos corregidos antes del run verde)
+
+El devnet encontró fallos que las pruebas unitarias no ven:
+1. Salida de Settings con 1,5 ADA; el ledger pide ~1,54 ADA (NFT + datum inline).
+2. `launchWalletConfigSettings` pasaba el nombre de token `wallet-settings`, pero
+   `launchParts` mintea `settings`, así que el redeemer de mint fallaba.
+3. Stream de token nativo con 2 ADA de compañía; el ledger pide ~2,03 ADA.
+4. WalletConfig usaba el validador `settings_typed`, que solo admite un datum de
+   un campo; el WalletConfig tiene dos. Ahora usa el `settings` de referencia.
+5. Salida `wallet` de la smart wallet con 1,5 ADA; el ledger pide ~1,54 ADA.
+6. Yaci DevKit devuelve un `dataHash` que no coincide con el datum inline; Mesh
+   rechaza ese UTxO. Se descarta el hash y se conserva el datum.
+7. `waitForTx` exigía ver el tx en una dirección concreta además del hash; Mesh
+   entrega una dirección de cambio nueva en cada llamada, así que un tx
+   confirmado parecía perdido. Ahora el hash es la prueba.
+
+## Estado
+
+VF-13b: cerrado. Los tres archivos de integración pasan contra un nodo real
+(Yaci DevKit) en CI, sin Docker local.
