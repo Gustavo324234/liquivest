@@ -66,6 +66,12 @@ export function findValidator(bp: Blueprint | null, suffix: string): string {
 
 export const MIN_FEE_UTXO_LOVELACE = 1_500_000n;
 export const MIN_BUYOUT_ASK_LOVELACE = 5_000_000n;
+/**
+ * Lovelace on a Settings launch output. It holds an NFT and an inline datum,
+ * so the ledger's min-UTxO is above the 1.5 ADA fee floor (about 1.54 ADA on a
+ * devnet), and the contracts-library default of 1.5 ADA fails the tx builder.
+ */
+export const SETTINGS_MIN_UTXO_LOVELACE = 3_000_000n;
 export const DEFAULT_TOKEN_COMPANION_LOVELACE = 2_000_000n;
 
 export type GiftCardProvider = IFetcher & ISubmitter & IEvaluator;

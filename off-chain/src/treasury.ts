@@ -44,6 +44,7 @@ import {
   extractAddressCredentials,
   type GiftCardProvider,
   isAdaAsset,
+  SETTINGS_MIN_UTXO_LOVELACE,
   type StreamDatum,
   streamDatumToData,
   unitOf,
@@ -541,6 +542,7 @@ export async function launchWalletConfigSettings(params: {
     },
     applyAuth: authCredential,
     networkId,
+    minUtxoLovelace: SETTINGS_MIN_UTXO_LOVELACE,
   });
   const built = await builder.build(parts, { payer: params.wallet });
   return {

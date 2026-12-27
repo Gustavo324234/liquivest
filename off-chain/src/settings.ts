@@ -34,7 +34,12 @@ import {
   settingsTypedScript,
 } from "@contracts-library/meshjs";
 
-import { findSettingsUtxo, type GiftCardProvider, type SettingsRef } from "./contract.js";
+import {
+  findSettingsUtxo,
+  type GiftCardProvider,
+  SETTINGS_MIN_UTXO_LOVELACE,
+  type SettingsRef,
+} from "./contract.js";
 
 // Version note: @contracts-library/meshjs (package.json) ships the Settings
 // validator that the on-chain code reads through contracts-library-aiken
@@ -445,6 +450,7 @@ export async function launchSettings(
       applyAuth: authCredential,
       authorizer,
       networkId: netId,
+      minUtxoLovelace: SETTINGS_MIN_UTXO_LOVELACE,
     }),
     ...extraParts,
   ];
