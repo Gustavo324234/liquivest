@@ -28,8 +28,8 @@ import {
   launchParts,
   recipientDatumCheckScript,
   SETTINGS_TOKEN_NAME,
+  settingsScript,
   settingsScriptAddress,
-  settingsTypedScript,
   smartWalletScript,
   smartWalletScriptAddress,
   walletConfigToData,
@@ -524,7 +524,10 @@ export async function launchWalletConfigSettings(params: {
   }
   const authCredential: Credential =
     params.authCredential ?? { kind: "key", hash: pubKeyHash };
-  const script = settingsTypedScript({
+  // The reference `settings` validator, not `settings_typed`: a WalletConfig
+  // value is `Constr 0 [members, threshold]` and the typed fork only admits a
+  // single-field constructor, so a typed launch fails the mint redeemer.
+  const script = settingsScript({
     seedUtxo: { txHash: seedUtxo.txHash, outputIndex: seedUtxo.outputIndex },
     proposeAuth: authCredential,
     applyAuth: authCredential,
