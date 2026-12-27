@@ -52,6 +52,30 @@ import {
   type VestedAssetInput,
 } from "./contract.js";
 
+/**
+ * Lovelace on the smart-wallet continuation output. The contracts-library funds
+ * it with 1.5 ADA, but a WalletDatum that lists three spender scripts needs
+ * about 1.54 ADA, so the tx builder rejects the mint on a devnet.
+ */
+const SMART_WALLET_MIN_LOVELACE = 3_000_000n;
+
+/** Raise the lovelace of the labeled `wallet` output above the ledger min-UTxO. */
+function raiseWalletOutput(parts: PartEntry[], lovelace: bigint): PartEntry[] {
+  return parts.map((part) => {
+    if (typeof part !== "object" || part === null || !("kind" in part)) {
+      return part;
+    }
+    if (part.kind !== "output" || part.label !== "wallet") return part;
+    return {
+      ...part,
+      output: {
+        ...part.output,
+        amount: { ...part.output.amount, coin: lovelace.toString() },
+      },
+    };
+  });
+}
+
 function stringToHex(value: string): string {
   return Buffer.from(value, "utf8").toString("hex");
 }
@@ -307,7 +331,9 @@ export class SmartWalletTreasury {
         ? [withdrawal.native({ script, amount: 0n })]
         : []),
     ];
-    return this.builder.build(parts, { payer: this.wallet });
+    return this.builder.build(raiseWalletOutput(parts, SMART_WALLET_MIN_LOVELACE), {
+      payer: this.wallet,
+    });
   }
 
   async deposit(walletUtxo: UTxO, depositAssets: Asset[] | bigint): Promise<BuiltTx> {

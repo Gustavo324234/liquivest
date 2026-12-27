@@ -169,7 +169,18 @@ describe.skipIf(!hasDevnet)("LiquiVest E2E with CIP-33 Reference Script (Yaci De
         streamUtxo: confirmed.utxo,
       });
       const claimHash = await signAndSubmit(claimTx);
-      await waitForTx(provider, claimHash, contractorAddr);
+      try {
+        await waitForTx(provider, claimHash, contractorAddr);
+      } catch (err) {
+        // Devnet diagnostics: a dropped claim tx leaves no trace, so report the
+        // tip and whether the output ever showed up on the beneficiary address.
+        const tip = await provider.fetchLatestBlock().catch(() => undefined);
+        const seen = (await provider.fetchUTxOs(claimHash).catch(() => [])).length;
+        throw new Error(
+          `${(err as Error).message}; tip=${String(tip?.height)} at ${String(tip?.time)}; ` +
+            `claimOutputsIndexed=${seen}`,
+        );
+      }
 
       const afterClaim = (
         await contractorContract.fetchStreams(treasuryStake || undefined)
