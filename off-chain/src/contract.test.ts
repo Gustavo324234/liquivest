@@ -15,6 +15,7 @@ import {
   computeBuyoutSplit,
   computeFeeSplit,
   decodeStreamDatum,
+  DEFAULT_TOKEN_COMPANION_LOVELACE,
   MIN_FEE_UTXO_LOVELACE,
   LiquiVestContract,
   type StreamDatum,
@@ -357,7 +358,9 @@ describe("LiquiVestContract SDK (LV-08)", () => {
     ]);
 
     expect(capturedParts).toHaveLength(2);
-    expect(capturedParts[0].output.amount.coin).toBe("2000000");
+    expect(capturedParts[0].output.amount.coin).toBe(
+      String(DEFAULT_TOKEN_COMPANION_LOVELACE),
+    );
     expect(capturedParts[0].output.amount.multiasset[tusdmPolicy][tusdmHex]).toBe("5000");
     expect(capturedParts[1].output.amount.coin).toBe("10000000");
   });

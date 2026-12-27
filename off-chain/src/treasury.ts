@@ -27,6 +27,7 @@ import {
   fullRecipientAllowListScript,
   launchParts,
   recipientDatumCheckScript,
+  SETTINGS_TOKEN_NAME,
   settingsScriptAddress,
   settingsTypedScript,
   smartWalletScript,
@@ -514,7 +515,9 @@ export async function launchWalletConfigSettings(params: {
   if (!seedUtxo) {
     throw new Error("Wallet has no UTxOs to seed WalletConfig settings");
   }
-  const tokenName = stringToHex("wallet-settings");
+  // launchParts mints SETTINGS_TOKEN_NAME, so the script parameters must use
+  // the same name; any other name makes the mint redeemer fail on-chain.
+  const tokenName = SETTINGS_TOKEN_NAME;
   const { pubKeyHash } = deserializeAddress(changeAddress);
   if (!pubKeyHash) {
     throw new Error("Wallet change address has no payment key hash");

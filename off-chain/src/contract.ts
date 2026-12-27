@@ -72,7 +72,12 @@ export const MIN_BUYOUT_ASK_LOVELACE = 5_000_000n;
  * devnet), and the contracts-library default of 1.5 ADA fails the tx builder.
  */
 export const SETTINGS_MIN_UTXO_LOVELACE = 3_000_000n;
-export const DEFAULT_TOKEN_COMPANION_LOVELACE = 2_000_000n;
+/**
+ * Lovelace attached to the output that carries a native-token stream: an
+ * output with assets and an inline datum needs about 2.03 ADA on a devnet, so
+ * the 2 ADA default fails the tx builder.
+ */
+export const DEFAULT_TOKEN_COMPANION_LOVELACE = 3_000_000n;
 
 export type GiftCardProvider = IFetcher & ISubmitter & IEvaluator;
 
