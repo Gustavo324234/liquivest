@@ -2,7 +2,7 @@ name: Devnet Integration
 
 on:
   push:
-    branches: [main, master]
+    branches: [main, master, mainnet-prep]
   pull_request:
   workflow_dispatch:
 
